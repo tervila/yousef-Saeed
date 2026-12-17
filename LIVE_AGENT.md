@@ -1,15 +1,22 @@
 # Dr. Dawa — Real-Time Live Voice AI Agent
 
-Dr. Dawa is now a **server-side, real-time, bidirectional voice agent** built on the
+Dr. Dawa is a **server-side, real-time, bidirectional voice agent** built on the
 **Gemini Live API** (native audio in → native audio out), wired to the real
 **Egyptian drug database (27,617 records)** through backend function calling.
 
-No website, dashboard, React screen or static prototype was added. The only client
-is a **terminal voice harness** (`tools/live-voice-client.ts`) used to test and use
-the live conversation. The existing kiosk UI is untouched and keeps the same
-`/live` WebSocket message protocol, but it must now fetch a short-lived ticket
-before connecting (see [§5](#5-client-websocket-protocol-live)); otherwise the
-upgrade is rejected with HTTP 401.
+There are now three clients:
+
+1. **Dr. Dawa Voice** — the standalone tablet experience at `/` (React + canvas
+   visualizer, Egyptian-Arabic UI, barge-in, live transcript). See
+   [`VOICE_APP.md`](./VOICE_APP.md) for the product/setup guide.
+2. **Classic kiosk** — the original dashboard at `/classic`; unchanged visually,
+   now using the browser ticket flow.
+3. **Terminal harness** — `tools/live-voice-client.ts` for diagnostics and
+   microphone/speaker testing.
+
+All browser clients fetch a short-lived ticket before opening `/live`; a direct
+WebSocket upgrade is rejected with HTTP 401. Gemini credentials and
+`LIVE_ACCESS_TOKEN` stay on the server.
 
 ---
 
@@ -53,7 +60,18 @@ Patient microphone / WAV file
                                                                      (27,617 Egyptian records)
 ```
 
-Flow: **access token → one-time ticket → WebSocket**, then
+Browser/tablet clients use a parallel path:
+
+```
+Tablet browser (/)
+   │  GET  /api/live/browser/session        → paired / mode
+   │  POST /api/live/browser/pair {code}    → HttpOnly device cookie (once)
+   │  POST /api/live/browser/ticket         → one-time ticket
+   ▼
+ws(s)://<host>/live?ticket=…  →  the same liveAgent / Gemini Live / pharmacyTools stack
+```
+
+Flow: **access token or paired device → one-time ticket → WebSocket**, then
 **patient voice → Gemini Live → function call → backend execution →
 function response → Gemini → spoken answer → automatic listening again**.
 
@@ -208,6 +226,43 @@ accepted as aliases for backwards compatibility.
 
 ### Authentication (required by default)
 
+**Browser/tablet flow (recommended for the standalone app):**
+
+```bash
+# 1) am I paired?
+curl -s http://127.0.0.1:3000/api/live/browser/session
+# => {"authRequired":true,"paired":true,"mode":"same-origin",...}
+
+# 2) pair once with the code configured on the server
+curl -s -c cookies.txt -X POST http://127.0.0.1:3000/api/live/browser/pair \
+  -H "Content-Type: application/json" -d '{"code":"<LIVE_BROWSER_PAIRING_CODE>"}'
+# => {"ok":true,"paired":true,...} + HttpOnly SameSite=Strict cookie
+
+# 3) exchange the cookie for a one-time ticket
+curl -s -b cookies.txt -X POST http://127.0.0.1:3000/api/live/browser/ticket
+# => {"ticket":"…","expiresInMs":60000,"wsPath":"/live",…}
+
+# 4) open ws://127.0.0.1:3000/live?ticket=<ticket>
+```
+
+Browser code never sends `LIVE_ACCESS_TOKEN`. Routes:
+
+| Route | Auth | Result |
+|---|---|---|
+| `GET /api/live/browser/session` | cookie optional | `{authRequired, paired, mode, pairingRequired, pairingConfigured, expiresAt}` |
+| `POST /api/live/browser/pair` | pairing code | sets `dr_dawa_device` (HttpOnly, `SameSite=Strict`, `Secure` on HTTPS) |
+| `POST /api/live/browser/ticket` | device cookie **or** trusted same-origin | `{ticket, expiresInMs, expiresAt, wsPath}` |
+| `POST /api/live/browser/logout` | — | clears the cookie |
+
+Modes: `open` (`LIVE_REQUIRE_AUTH=false`, local only), `device` (paired cookie),
+`same-origin` (trusted kiosk, `LIVE_BROWSER_TRUST_SAME_ORIGIN=true`), `unpaired`.
+The same-origin check uses `Origin` when present, then `Sec-Fetch-Site`, then
+`Referer`; browsers omit `Origin` on same-origin GETs. Pairing failures are
+rate-limited per IP (8 / 10 min). For any public deployment, disable
+same-origin trust, set a long random pairing code, and serve over HTTPS.
+
+**Terminal / trusted service flow:**
+
 ```bash
 # 1) exchange the server-side access token for a one-time ticket
 curl -s -X POST http://127.0.0.1:3000/api/live/ticket \
@@ -218,8 +273,7 @@ curl -s -X POST http://127.0.0.1:3000/api/live/ticket \
 #    ws://127.0.0.1:3000/live?ticket=<ticket>
 ```
 
-Browser code must call `/api/live/ticket` first and then open the WebSocket; a
-direct connection to `/live` now returns HTTP 401. Tickets are single-use, so
+A direct connection to `/live` returns HTTP 401. Tickets are single-use, so
 request a fresh one for every reconnect/reload.
 
 Client → server:
@@ -253,9 +307,36 @@ Server → client:
 {"emergency":{"isEmergency":true,"warningSigns":[...],"immediateActionAr":"...","emergencyContact":"..."}}
 ```
 
-The existing kiosk UI reads `audio`, `interrupted`, `inputTranscript`,
-`outputTranscript` and `status: connected`, so the message payloads remain
-wire-compatible; only the ticket step before connecting is new.
+The standalone voice app and the classic kiosk read `audio`, `interrupted`,
+`inputTranscript`, `outputTranscript` and `status: connected`; the payloads stay
+wire-compatible, only the ticket step before connecting is new.
+
+### ESP32 / embedded client contract
+
+The ESP32 is an **audio peripheral**, not a Gemini client. It must never hold
+`GEMINI_API_KEY` or `LIVE_ACCESS_TOKEN` in firmware. Two supported shapes:
+
+1. **Recommended: backend bridge.** The ESP32 talks to a small device endpoint on
+   the Dr. Dawa server (or a local gateway) using a per-device credential. The
+   gateway owns the ticket exchange and forwards raw PCM. This keeps the WebSocket
+   ticket, Origin checks and rate limits server-side.
+2. **Direct WebSocket with a device credential.** Provision a per-device token on
+   the server, exchange it for a ticket, then open `ws(s)://host/live?ticket=…`.
+   Do not reuse the browser pairing cookie on the device.
+
+Audio contract:
+
+| Direction | Format |
+|---|---|
+| ESP32 → server | mono, 16-bit little-endian PCM, 16 kHz, ~20–100 ms chunks, base64 in `{"audio":"…"}` |
+| Server → ESP32 | mono, 16-bit little-endian PCM, 24 kHz, base64 in `{"audio":"…","mimeType":"audio/pcm;rate=24000"}` |
+
+Recommended device sequence: connect → wait for `{"status":"connected"}` → stream
+mic frames → play `audio` frames through an I2S DAC → on `interrupted`, stop and
+flush the playback queue immediately → request a **new** ticket for every
+reconnect. Send `{"type":"ping"}` every 20 s and `{"type":"end"}` before deep
+sleep. Expect one server-side session per device; tickets are single-use and
+expire after `LIVE_TICKET_TTL_MS` (60 s by default).
 
 ---
 
@@ -271,6 +352,14 @@ wire-compatible; only the ticket step before connecting is new.
 | `tools/live-voice-client.ts` | Terminal live voice client (mic → WS, 24 kHz playback, WAV input/output, text mode, transcripts, tool/emergency display) |
 | `tools/mock-gemini-live.ts` | Protocol-level Gemini Live mock used only by tests |
 | `tools/test-live-agent.ts` | Offline end-to-end test suite (89 checks, including authentication) |
+| `tools/test-browser-auth.ts` | 16 focused checks for pairing, device cookie, tickets and same-origin trust |
+| `src/server/browserAuth.ts` | HttpOnly device session, pairing, trusted same-origin mode, `/api/live/browser/*` routes |
+| `src/voice/DrDawaVoiceApp.tsx` | Standalone tablet UI: landing, live session, pairing, errors, emergency banner |
+| `src/voice/useDrDawaLive.ts` | Browser session state machine and `/live` WebSocket client |
+| `src/voice/audioEngine.ts` | 16 kHz mic capture/downsample and 24 kHz queued playback with barge-in flush |
+| `src/voice/VoiceVisualizer.tsx` | Canvas spectrum + orbit visualization |
+| `src/voice/voice.css` | Dr. Dawa visual system, safe-area and reduced-motion rules |
+| `VOICE_APP.md` | Standalone app setup, tablet guide, API and honest test limitations |
 | `tools/live-agent-test-report.json` | Generated machine-readable test report (latest run) |
 | `LIVE_AGENT.md` | This document |
 
@@ -279,11 +368,15 @@ wire-compatible; only the ticket step before connecting is new.
 | File | Change |
 |---|---|
 | `server.ts` | Replaced the old non-functional inline `/live` handler with `attachLiveVoiceServer`; added `/api/live/ticket` + `/api/live/auth-status`; removed the fake Live client; added `PORT`; extended `/api/status` with live-agent info/auth/metrics; added `/api/medical-reports/:id`; fixed `InteractionAuditResult` misuse in `/api/check-interactions`, `/api/chat` and demo responses |
-| `package.json` | Added `agent:voice`, `agent:status`, `agent:test` scripts |
-| `.env.example` | Documented every Live, authentication, model, VAD, rotation and client variable |
+| `package.json` | Added `agent:voice`, `agent:status`, `agent:test`, `agent:test:browser` scripts |
+| `.env.example` | Documented every Live, authentication, model, VAD, rotation, browser-session and client variable |
+| `server.ts` | Browser session routes and `auth.browser` in `/api/status` |
+| `src/main.tsx` | `/` mounts the standalone voice app; `/classic` keeps the dashboard |
+| `index.html` | Tablet/PWA viewport, theme color and Dr. Dawa metadata |
 | `.gitignore` | Ignore terminal recordings and test temp files |
 
-No frontend component was added or redesigned.
+The classic dashboard was preserved at `/classic`; the new standalone voice app
+is the default entry at `/`.
 
 ---
 
@@ -407,22 +500,43 @@ server, or need a token.
 ### 7.5 Run the automated test suite
 
 ```bash
-npm run agent:test
+npm run agent:test           # live agent / DB / protocol: 89 checks
+npm run agent:test:browser   # browser pairing + ticket flow: 16 checks
 ```
 
-It starts the mock Gemini Live server plus the real Dr. Dawa server, exercises the
-whole stack (including ticket authentication and scheduled rotation), writes
-`tools/live-agent-test-report.json`, and exits non-zero on any failure. It needs
-**no API key and no internet**. Each test server gets its own `LIVE_ACCESS_TOKEN`
-so real secrets are never involved.
+`agent:test` starts the mock Gemini Live server plus the real Dr. Dawa server,
+exercises the whole stack (including ticket authentication and scheduled
+rotation), writes `tools/live-agent-test-report.json`, and exits non-zero on any
+failure. `agent:test:browser` starts two isolated servers and checks pairing,
+HttpOnly cookies, ticket gating, same-origin trust and Referer fallback. Both need
+**no API key and no internet**. Each test server gets its own token/code so real
+secrets are never involved.
+
+### 7.6 Use the tablet voice app
+
+1. Set `GEMINI_API_KEY`, `LIVE_ACCESS_TOKEN`, and either
+   `LIVE_BROWSER_PAIRING_CODE` (recommended) or
+   `LIVE_BROWSER_TRUST_SAME_ORIGIN=true` (local kiosk) in `.env`.
+2. Start the server: `npm run dev`.
+3. On the Android tablet, open the app in Chrome. Use an HTTPS URL or
+   `adb reverse tcp:3000 tcp:3000` + `http://localhost:3000/`; a plain
+   `http://<lan-ip>:3000/` loads the page but Chrome blocks the microphone
+   (secure-context requirement). `/classic` still opens the old dashboard.
+4. If pairing is on, enter the code once. The tablet keeps an HttpOnly device
+   cookie for `LIVE_BROWSER_SESSION_TTL_MS` (30 days by default).
+5. Allow the microphone when Chrome asks, then tap **ابدأ المحادثة**. Use
+   headphones on a tablet to avoid echo; Chrome's echo cancellation usually
+   handles it, but raw PCM has no WebRTC AEC.
+
+Full product/setup notes: [`VOICE_APP.md`](./VOICE_APP.md).
 
 ---
 
 ## 8. Test results (latest run)
 
-Command: `npx tsx tools/test-live-agent.ts`
+Commands: `npx tsx tools/test-live-agent.ts` and `npx tsx tools/test-browser-auth.ts`
 
-**Result: 89/89 checks passed, 0 failed.**
+**Results: 89/89 live-agent checks passed, 16/16 browser-auth checks passed, 0 failed.**
 
 | Area | Checks |
 |---|---|
@@ -445,6 +559,34 @@ Command: `npx tsx tools/test-live-agent.ts`
 | Explicit local-only no-auth mode | 3 |
 | Scheduled session rotation + resumed context, no duplicate greeting | 3 |
 | Brute-force rate limiting (spoofed `X-Forwarded-For` cannot bypass) | 1 |
+
+Browser/tablet suite (`tools/test-browser-auth.ts`):
+
+| Area | Checks |
+|---|---|
+| Unpaired session, wrong pair code, correct pair + HttpOnly/SameSite cookie, secret-free response, Secure flag behind HTTPS, tampered cookie | 7 |
+| No cookie → no ticket; paired cookie → ticket; ticket does not expose the server token | 3 |
+| Ticket accepted by the real `/live` upgrade gate | 1 |
+| Trusted same-origin kiosk, browser GET without Origin, foreign Referer | 3 |
+| Cross-origin ticket rejection + same-origin ticket issuance | 2 |
+
+UI verification: the standalone app was rendered in headless Chromium 158 at
+1024×768 and 800×1280 (landscape/portrait tablet), with fake media devices. The
+landing, session, pairing and missing-key error states were screenshotted; the
+mock Gemini greeting produced a live transcript and a listening state. The
+**قاطعني** control appeared during mock playback, sent one `interrupt` frame and
+returned to listening. Pairing through the UI set an HttpOnly device cookie.
+
+| Screenshot | State |
+|---|---|
+| ![Landing](docs/screenshots/voice-landing-tablet.jpg) | Tablet landing / CTA |
+| ![Pairing](docs/screenshots/voice-pairing.jpg) | One-time device pairing |
+| ![Landscape session](docs/screenshots/voice-session-landscape.jpg) | Mock Live listening + transcript (landscape) |
+| ![Portrait session](docs/screenshots/voice-session-portrait.jpg) | Mock Live session (portrait) |
+| ![Missing key](docs/screenshots/voice-missing-key.jpg) | Honest missing-key error state |
+
+These are development screenshots from the mock/fake-media run, not evidence of
+real Gemini audio quality.
 
 Representative verified facts:
 
@@ -488,6 +630,12 @@ Therefore:
 - The terminal client's microphone/playback code paths are implemented against
   standard `sox`/`arecord`/`aplay`/`play`/`ffplay` CLI contracts but were not run
   here; its WAV streaming and WAV saving paths **were** tested.
+- The tablet UI's microphone capture and speaker playback were exercised only in
+  headless Chromium with **fake media devices**, not on a physical Android
+  tablet. Real acoustic echo, speaker/mic gain, Android Chrome permission UI and
+  tactile barge-in timing still need a device pass.
+- The UI screenshots with a live transcript use the **protocol mock**, not Google
+  Gemini. No screenshot claims real model audio quality.
 - `npm run agent:voice -- --audio-check` **was** run in this sandbox and correctly
   reported every capture/playback tool as missing, proving the diagnostics path.
   Its install/test instructions are in [§7.4](#74-start-a-live-voice-conversation-terminal),
@@ -514,8 +662,13 @@ npm run agent:voice -- --text              # real Gemini, typed input, real audi
 - Tickets, failure buckets and reconnect state are per server process; there is
   no Redis/session store. Multiple instances need the same `LIVE_TICKET_SECRET`,
   sticky routing for tickets, and cannot resume a Gemini session across nodes.
-- The existing browser kiosk UI must call `/api/live/ticket` before opening
-  `/live`; it cannot connect directly anymore.
+- The standalone browser app and `/classic` must call the browser ticket route
+  before opening `/live`; neither can connect directly anymore.
+- Browser session cookies are stateless HMACs; logout clears the browser cookie
+  but cannot revoke an already-issued cookie server-side before its TTL. Rotate
+  `LIVE_BROWSER_COOKIE_SECRET` to invalidate all devices.
+- `LIVE_BROWSER_TRUST_SAME_ORIGIN=true` is for a kiosk served from the same origin.
+  It is not a per-user login; turn it off and use pairing for public deployments.
 - Medical reports are stored in a bounded in-memory map (last 200), not a database.
 - The Egyptian database contains company/price/package strings exactly as provided;
   missing values are surfaced as `Not available in database`, never guessed.
@@ -551,6 +704,10 @@ All are read from the server process environment (`.env` in development).
 | `LIVE_ALLOWED_ORIGINS` | unset → same host only | Comma-separated browser origin allowlist |
 | `LIVE_ALLOW_QUERY_TOKEN` | `false` | Legacy `?access_token=` support (discouraged) |
 | `LIVE_AUTH_MAX_FAILURES` | `12` | Failed auth attempts per IP per 60 s |
+| `LIVE_BROWSER_PAIRING_CODE` | unset | One-time device pairing code; at least 6 chars. Recommended for tablets |
+| `LIVE_BROWSER_TRUST_SAME_ORIGIN` | `false` | Trust same-origin browser requests without a cookie (local kiosk only) |
+| `LIVE_BROWSER_SESSION_TTL_MS` | `2592000000` (30 d) | Device cookie lifetime, capped at 365 d |
+| `LIVE_BROWSER_COOKIE_SECRET` | derived from ticket token | Separate HMAC key for device cookies; rotate to revoke all devices |
 | `LIVE_AUTO_GREETING` | `true` | Send the approved greeting once per session |
 | `LIVE_VAD_SILENCE_MS` | `500` | End-of-speech silence threshold |
 | `LIVE_VAD_PREFIX_MS` | `20` | VAD prefix padding |

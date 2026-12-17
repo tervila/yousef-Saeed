@@ -12,7 +12,8 @@
     "lint": "tsc --noEmit",
     "agent:voice": "tsx tools/live-voice-client.ts",
     "agent:status": "tsx tools/live-voice-client.ts --status",
-    "agent:test": "tsx tools/test-live-agent.ts"
+    "agent:test": "tsx tools/test-live-agent.ts",
+    "agent:test:browser": "tsx tools/test-browser-auth.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
