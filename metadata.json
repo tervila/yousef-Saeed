@@ -1,0 +1,6 @@
+{
+  "name": "Dr. Dawa – Smart Pharmacy Assistant",
+  "description": "An AI-powered smart pharmacy assistant kiosk and web application for verified medicine information, symptom guidance, drug interaction checks, package recognition, and live voice consultation in Egyptian and Modern Standard Arabic.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
