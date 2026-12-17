@@ -6,8 +6,10 @@ Dr. Dawa is now a **server-side, real-time, bidirectional voice agent** built on
 
 No website, dashboard, React screen or static prototype was added. The only client
 is a **terminal voice harness** (`tools/live-voice-client.ts`) used to test and use
-the live conversation. The existing kiosk UI is untouched and can keep using the
-same `/live` WebSocket protocol.
+the live conversation. The existing kiosk UI is untouched and keeps the same
+`/live` WebSocket message protocol, but it must now fetch a short-lived ticket
+before connecting (see [§5](#5-client-websocket-protocol-live)); otherwise the
+upgrade is rejected with HTTP 401.
 
 ---
 
@@ -17,9 +19,10 @@ same `/live` WebSocket protocol.
 Patient microphone / WAV file
         │  16 kHz 16-bit PCM, ~100 ms chunks
         ▼
-┌───────────────────────────────┐        ws(s)://<host>/live        ┌────────────────────────────┐
-│ Terminal client               │ ◀────────────────────────────────▶ │ Dr. Dawa server (Node)      │
-│ tools/live-voice-client.ts    │   JSON audio in / audio + events out│ src/server/liveAgent.ts     │
+┌───────────────────────────────┐  POST /api/live/ticket (Bearer)   ┌────────────────────────────┐
+│ Terminal client               │ ──────────────────────────────────▶ │ Dr. Dawa server (Node)      │
+│ tools/live-voice-client.ts    │ ◀──────────── {ticket} ──────────── │ src/server/liveAuth.ts      │
+│                               │  ws(s)://<host>/live?ticket=…      │ src/server/liveAgent.ts     │
 │ sox/arecord + aplay/play      │                                    │  • 1 Gemini session/client  │
 └───────────────────────────────┘                                    │  • auto greeting            │
                                                                      │  • VAD barge-in handling    │
@@ -50,7 +53,8 @@ Patient microphone / WAV file
                                                                      (27,617 Egyptian records)
 ```
 
-Flow: **patient voice → Gemini Live → function call → backend execution →
+Flow: **access token → one-time ticket → WebSocket**, then
+**patient voice → Gemini Live → function call → backend execution →
 function response → Gemini → spoken answer → automatic listening again**.
 
 ---
@@ -62,7 +66,7 @@ function response → Gemini → spoken answer → automatic listening again**.
 | SDK | `@google/genai` (server-side only) |
 | API version | `v1beta` |
 | Transport | Gemini Live WebSocket via `ai.live.connect()` |
-| Model candidates (tried in order) | `GEMINI_LIVE_MODEL` env override → `gemini-4-live` (model already configured in the project) → `gemini-3.8-live` (documented GA low-latency Live model) → `gemini-3.1-flash-live-preview` → `gemini-2.5-flash-native-audio-preview-12-2025` |
+| Model candidates (tried in order) | `GEMINI_LIVE_MODEL` → optional `GEMINI_LIVE_MODELS` list → `gemini-4-live` → `gemini-3.8-live` (GA) → `gemini-live-1` |
 | Output modality | `AUDIO` only (native audio) |
 | Input audio | raw 16-bit little-endian PCM, mono, 16 kHz |
 | Output audio | raw 16-bit little-endian PCM, mono, 24 kHz |
@@ -73,7 +77,8 @@ function response → Gemini → spoken answer → automatic listening again**.
 | Transcription | input + output audio transcription enabled |
 | Context | server-side Gemini session, sliding-window compression, session resumption |
 | Tools | 6 function declarations, `BLOCKING` by default so the spoken answer is grounded in a real backend result |
-| Reconnection | `goAway` and socket closes trigger automatic reconnect with the session-resumption handle and exponential backoff |
+| Reconnection | `goAway` and socket closes trigger automatic reconnect with the session-resumption handle and exponential backoff; an expired/rejected handle falls back once to a fresh session |
+| Long calls | proactive session rotation (`LIVE_SESSION_ROTATE_MS`, default 8 min) before the provider's ~10-minute Live limit, resumed without a second greeting |
 
 If a model candidate is unavailable, the agent moves to the next candidate; an
 invalid/permission-denied API key stops the loop with a clear `auth_failed` error
@@ -81,7 +86,10 @@ instead of retrying forever.
 
 ### Session lifecycle
 
-1. Client connects to `/live`; the server opens one Gemini Live session.
+0. The client exchanges `LIVE_ACCESS_TOKEN` for a short-lived ticket, then
+   connects to `/live?ticket=...`. The server authenticates the HTTP upgrade
+   before creating any session.
+1. The server opens one Gemini Live session.
 2. On `setupComplete`, the server sends a non-spoken internal turn that makes the
    model greet the patient with the approved line:
    **«أهلاً بيك، أنا دكتور دواء. عامل إيه؟ اتفضل، سامعك.»**
@@ -95,6 +103,7 @@ instead of retrying forever.
    `functionResponse`, and Gemini speaks the answer.
 6. On `goAway`/disconnect the server stores the resumption handle, reconnects, and
    flushes audio buffered during the gap — **without repeating the greeting**.
+   Long calls are proactively rotated the same way before the provider limit.
 7. Emergency red flags in either the patient transcript or tool arguments trigger
    a client `emergency` event, an emergency tool result, and a hard block on any
    OTC recommendation.
@@ -107,6 +116,41 @@ instead of retrying forever.
 - Tested: the key is absent from every client message, from `/api/status`, and
   from server logs.
 - `GEMINI_LIVE_BASE_URL` is optional and server-side only (proxy / offline tests).
+  In production it is ignored unless `LIVE_ALLOW_BASE_URL_OVERRIDE=true`.
+
+**`/live` authentication (enabled by default).** The long-lived secret is never
+placed in a WebSocket URL (except the discouraged legacy `LIVE_ALLOW_QUERY_TOKEN`
+mode):
+
+1. Client: `POST /api/live/ticket` with `Authorization: Bearer <LIVE_ACCESS_TOKEN>`.
+2. Server: returns an HMAC-SHA256-signed ticket (`jti`, `iat`, `exp`, `aud`),
+   short-lived (default 60 s, max 5 min) and **single-use**.
+3. Client: connects to `ws(s)://<host>/live?ticket=<ticket>`.
+
+Rejections happen at the HTTP upgrade (the `ws` server uses `noServer: true`):
+
+| Status | Code | Meaning |
+|---|---|---|
+| 401 | `missing_ticket` / `invalid_ticket` / `expired_ticket` / `ticket_already_used` | Obtain a new ticket |
+| 403 | `origin_not_allowed` / `ticket_ip_mismatch` | Browser origin or IP does not match policy |
+| 429 | `too_many_auth_failures` | Too many failed attempts from this IP (60 s window) |
+| 503 | `live_auth_not_configured` | `LIVE_REQUIRE_AUTH=true` but `LIVE_ACCESS_TOKEN` is missing/too short — **fail closed** |
+
+Additional controls:
+
+- Token must be at least 16 characters; generate with `openssl rand -hex 32`.
+- `LIVE_ALLOWED_ORIGINS` is a comma-separated allowlist. When empty, only
+  same-host origins are accepted; non-browser clients without `Origin` pass.
+- `LIVE_BIND_TICKET_TO_IP=true` binds a ticket to the requesting IP.
+- `LIVE_TRUST_PROXY=true` is required behind a reverse proxy; otherwise
+  `X-Forwarded-For` is ignored so it cannot be spoofed to bypass rate limits.
+- `LIVE_ALLOW_QUERY_TOKEN=true` exists only for legacy clients and is off by
+  default; it puts the long-lived token in a URL, so do not use it publicly.
+- Tickets and failure buckets are in memory. Multiple instances need a shared
+  `LIVE_TICKET_SECRET` and sticky routing, or a shared store (not included).
+- Secrets are never logged, returned by `/api/status`, or sent to clients.
+- The health endpoint `GET /api/live/auth-status` exposes only non-secret policy
+  (`required`, `configured`, `allowQueryToken`, `allowedOriginsCount`, `ticketTtlMs`).
 
 ---
 
@@ -162,6 +206,22 @@ accepted as aliases for backwards compatibility.
 
 ## 5. Client WebSocket protocol (`/live`)
 
+### Authentication (required by default)
+
+```bash
+# 1) exchange the server-side access token for a one-time ticket
+curl -s -X POST http://127.0.0.1:3000/api/live/ticket \
+  -H "Authorization: Bearer $LIVE_ACCESS_TOKEN"
+# => {"authRequired":true,"ticket":"…","expiresInMs":60000,"wsPath":"/live",…}
+
+# 2) connect with the ticket (terminal client does this automatically)
+#    ws://127.0.0.1:3000/live?ticket=<ticket>
+```
+
+Browser code must call `/api/live/ticket` first and then open the WebSocket; a
+direct connection to `/live` now returns HTTP 401. Tickets are single-use, so
+request a fresh one for every reconnect/reload.
+
 Client → server:
 
 ```jsonc
@@ -194,7 +254,8 @@ Server → client:
 ```
 
 The existing kiosk UI reads `audio`, `interrupted`, `inputTranscript`,
-`outputTranscript` and `status: connected`, so it remains wire-compatible.
+`outputTranscript` and `status: connected`, so the message payloads remain
+wire-compatible; only the ticket step before connecting is new.
 
 ---
 
@@ -204,11 +265,12 @@ The existing kiosk UI reads `audio`, `interrupted`, `inputTranscript`,
 
 | File | Purpose |
 |---|---|
-| `src/server/liveAgent.ts` | Gemini Live session manager: setup, greeting, audio bridge, VAD/interruption, function calling, reconnect/resumption, emergency screen, `/live` WebSocket attachment |
+| `src/server/liveAgent.ts` | Gemini Live session manager: authenticated `/live` upgrade, setup, greeting, audio bridge, VAD/interruption, function calling, reconnect/resumption, proactive rotation, emergency screen |
+| `src/server/liveAuth.ts` | Short-lived single-use ticket issuance/verification, Origin checks, per-IP failure rate limiting, fail-closed configuration |
 | `src/server/pharmacyTools.ts` | Function declarations + verified backend execution + hard safety gates + in-memory medical reports |
 | `tools/live-voice-client.ts` | Terminal live voice client (mic → WS, 24 kHz playback, WAV input/output, text mode, transcripts, tool/emergency display) |
 | `tools/mock-gemini-live.ts` | Protocol-level Gemini Live mock used only by tests |
-| `tools/test-live-agent.ts` | Offline end-to-end test suite (66 checks) |
+| `tools/test-live-agent.ts` | Offline end-to-end test suite (89 checks, including authentication) |
 | `tools/live-agent-test-report.json` | Generated machine-readable test report (latest run) |
 | `LIVE_AGENT.md` | This document |
 
@@ -216,9 +278,9 @@ The existing kiosk UI reads `audio`, `interrupted`, `inputTranscript`,
 
 | File | Change |
 |---|---|
-| `server.ts` | Replaced the old non-functional inline `/live` handler with `attachLiveVoiceServer`; removed the fake Live client; added `PORT`; extended `/api/status` with live-agent info/metrics; added `/api/medical-reports/:id`; fixed `InteractionAuditResult` misuse in `/api/check-interactions`, `/api/chat` and demo responses |
+| `server.ts` | Replaced the old non-functional inline `/live` handler with `attachLiveVoiceServer`; added `/api/live/ticket` + `/api/live/auth-status`; removed the fake Live client; added `PORT`; extended `/api/status` with live-agent info/auth/metrics; added `/api/medical-reports/:id`; fixed `InteractionAuditResult` misuse in `/api/check-interactions`, `/api/chat` and demo responses |
 | `package.json` | Added `agent:voice`, `agent:status`, `agent:test` scripts |
-| `.env.example` | Documented Live model/voice/VAD/reconnect/tool env variables |
+| `.env.example` | Documented every Live, authentication, model, VAD, rotation and client variable |
 | `.gitignore` | Ignore terminal recordings and test temp files |
 
 No frontend component was added or redesigned.
@@ -238,10 +300,17 @@ No frontend component was added or redesigned.
 
 ```bash
 cp .env.example .env
-# edit .env:
-# GEMINI_API_KEY="..."                 (required)
-# GEMINI_LIVE_MODEL="gemini-3.8-live"  (optional override; default tries gemini-4-live then 3.8)
+# edit .env and set at least:
+#   GEMINI_API_KEY="..."                 (required for real voice)
+#   LIVE_ACCESS_TOKEN="$(openssl rand -hex 32)"   (required by default)
 ```
+
+`LIVE_ACCESS_TOKEN` is the shared secret a trusted client exchanges for a
+one-time ticket. If it is missing while `LIVE_REQUIRE_AUTH=true` (the default),
+the server **fails closed**: `/live` returns HTTP 503 instead of running open.
+For a local-only demo you may set `LIVE_REQUIRE_AUTH=false`, but never expose
+that mode to a network. The full list with defaults is in
+[Appendix A](#appendix-a--environment-variables).
 
 ### 7.3 Install & start the server
 
@@ -262,8 +331,16 @@ The log should print the model chain and `Live voice agent: ready`.
 
 ### 7.4 Start a live voice conversation (terminal)
 
+The terminal client fetches a ticket automatically from `--token` or
+`DR_DAWA_ACCESS_TOKEN` (it must match the server's `LIVE_ACCESS_TOKEN`).
+
 ```bash
+# preferred: keep the secret out of shell history
+export DR_DAWA_ACCESS_TOKEN="$(grep '^LIVE_ACCESS_TOKEN=' .env | cut -d= -f2- | tr -d '\"')"
 npm run agent:voice
+
+# or pass it explicitly
+npm run agent:voice -- --token "<same value as LIVE_ACCESS_TOKEN>"
 ```
 
 Speak naturally in Egyptian Arabic. Press **Ctrl+C** to end. `/interrupt` flushes
@@ -272,6 +349,9 @@ the current answer. `/report REP-xxxxxxxx` fetches a generated medical report.
 Other modes:
 
 ```bash
+# check microphone / speaker tooling before the call
+npm run agent:voice -- --audio-check
+
 # no microphone / CI / headless: type instead of speaking
 npm run agent:voice -- --text
 
@@ -288,6 +368,32 @@ npm run agent:voice -- --say "عندي صداع بقاله يومين، أخد �
 If no audio device exists, the client automatically falls back to text mode; the
 server-side agent and all tools still work identically.
 
+#### Microphone and speaker check (exact steps)
+
+1. **Inspect the machine** — run `npm run agent:voice -- --audio-check`. It prints
+   the platform, whether the terminal is interactive, and which capture/playback
+   tools exist (`sox`, `rec`, `arecord`; `aplay`, `play`, `ffplay`).
+2. **Install missing tools** (Debian/Ubuntu):
+   `sudo apt update && sudo apt install sox alsa-utils`
+   (Fedora: `sudo dnf install sox alsa-utils`).
+3. **Test the microphone outside Dr. Dawa**:
+   `arecord -d 3 -f S16_LE -r 16000 -c 1 test.wav`
+   (or `sox -d -r 16000 -c 1 -b 16 test.wav trim 0 3`), then play it back with
+   `aplay test.wav` (or `play test.wav`). You should hear your own voice.
+4. **Test Dr. Dawa end-to-end**:
+   `npm run agent:voice -- --save-audio reply.wav`, say
+   «عندي صداع بقاله يومين، أخد إيه؟», and confirm: your words appear in the
+   terminal transcript, Dr. Dawa answers in Egyptian Arabic through the speaker,
+   and `reply.wav` contains the spoken reply.
+5. **No speaker/headless?** Use `--no-play --save-audio reply.wav`, then copy the
+   WAV to a machine with audio. **No microphone?** Use
+   `--input question.wav --save-audio reply.wav` or `--text`.
+6. **Feedback/echo?** Wear headphones. The terminal client uses raw PCM without
+   acoustic echo cancellation, so speakers can make Dr. Dawa interrupt itself.
+
+`--audio-check` is a diagnostics command; it does not record, play, contact the
+server, or need a token.
+
 ### 7.5 Run the automated test suite
 
 ```bash
@@ -295,8 +401,10 @@ npm run agent:test
 ```
 
 It starts the mock Gemini Live server plus the real Dr. Dawa server, exercises the
-whole stack, writes `tools/live-agent-test-report.json`, and exits non-zero on any
-failure. It needs **no API key and no internet**.
+whole stack (including ticket authentication and scheduled rotation), writes
+`tools/live-agent-test-report.json`, and exits non-zero on any failure. It needs
+**no API key and no internet**. Each test server gets its own `LIVE_ACCESS_TOKEN`
+so real secrets are never involved.
 
 ---
 
@@ -304,11 +412,12 @@ failure. It needs **no API key and no internet**.
 
 Command: `npx tsx tools/test-live-agent.ts`
 
-**Result: 66/66 checks passed, 0 failed.**
+**Result: 89/89 checks passed, 0 failed.**
 
 | Area | Checks |
 |---|---|
-| Server status / configuration | 6 |
+| Server status / configuration (incl. auth policy, no secrets) | 8 |
+| `/live` authentication: ticket issuance, wrong/missing token, forged/replayed/expired ticket, cross-origin rejection | 7 |
 | WebSocket + Gemini Live handshake (native audio, system instruction, 6 tools, BLOCKING, voice, transcription, VAD, resumption) | 10 |
 | Automatic greeting + 24 kHz audio downlink | 3 |
 | Microphone 16 kHz PCM uplink | 2 |
@@ -318,10 +427,14 @@ Command: `npx tsx tools/test-live-agent.ts`
 | Barge-in interruption + continued listening | 3 |
 | Tool-call cancellation | 2 |
 | Session resumption / automatic reconnection / no duplicate greeting | 6 |
-| API-key protection (client, logs, server-to-server only) | 3 |
+| API-key **and access-token** protection (client, logs, server-to-server only, report hygiene) | 6 |
 | Terminal client (text/tool display, WAV saving, recorded-WAV streaming) | 5 |
 | Missing API key failure handling | 2 |
 | Unreachable Gemini endpoint failure handling | 3 |
+| Ticket expiry + fail-closed / no-auth configuration | 4 |
+| Explicit local-only no-auth mode | 3 |
+| Scheduled session rotation + resumed context, no duplicate greeting | 3 |
+| Brute-force rate limiting (spoofed `X-Forwarded-For` cannot bypass) | 1 |
 
 Representative verified facts:
 
@@ -335,9 +448,15 @@ Representative verified facts:
   `needs_more_info` and Arabic follow-up questions.
 - A completed assessment returned only verified OTC records with prices.
 - Chest pain hard-blocked OTC recommendations (`emergency`).
-- The greeting nudge was sent exactly once, including across a reconnect.
-- Session resumption sent `{"handle":"resume-handle-1"}` to Gemini.
-- The test API key never appeared in any client payload or server log.
+- The greeting nudge was sent exactly once, including across a reconnect and a
+  scheduled rotation.
+- Session resumption sent the stored handle to Gemini (`resume-away-2-1` after
+  `goAway`; `resume-initial-6` after scheduled rotation).
+- The test API key never appeared in any client payload, `/api/status`, server
+  log or test report; the same is true for `LIVE_ACCESS_TOKEN` and ticket URLs.
+- Unauthenticated, forged, expired and already-used tickets were all rejected at
+  the HTTP upgrade (401); a cross-origin browser upgrade got 403; missing server
+  configuration returned 503; repeated failures returned 429.
 
 The machine-readable report is in `tools/live-agent-test-report.json`.
 
@@ -359,28 +478,79 @@ Therefore:
 - The terminal client's microphone/playback code paths are implemented against
   standard `sox`/`arecord`/`aplay`/`play`/`ffplay` CLI contracts but were not run
   here; its WAV streaming and WAV saving paths **were** tested.
+- `npm run agent:voice -- --audio-check` **was** run in this sandbox and correctly
+  reported every capture/playback tool as missing, proving the diagnostics path.
+  Its install/test instructions are in [§7.4](#74-start-a-live-voice-conversation-terminal),
+  but the physical recording and playback steps still need a real audio device.
 
 To close these gaps:
 
 ```bash
-GEMINI_API_KEY=... npm run dev
-npm run agent:voice            # real mic + real Gemini
-npm run agent:voice -- --text  # real Gemini, typed input, real audio back
+export GEMINI_API_KEY="..."
+export LIVE_ACCESS_TOKEN="$(openssl rand -hex 32)"
+npm run dev
+npm run agent:voice -- --audio-check       # confirm mic/speaker tooling
+npm run agent:voice -- --token "$LIVE_ACCESS_TOKEN"   # real mic + real Gemini
+npm run agent:voice -- --text              # real Gemini, typed input, real audio back
 ```
 
 ---
 
 ## 9. Operational limitations
 
-- `/live` has no authentication. Suitable for a local kiosk/LAN; put it behind
-  authentication/TLS before exposing it publicly.
-- Reconnect state is per server process; there is no Redis/session store, so
-  reconnect across server instances is not supported.
+- `/live` is protected by a **shared access token → one-time ticket** scheme, not
+  per-user accounts. Anyone with `LIVE_ACCESS_TOKEN` can open a voice session, so
+  distribute it only to trusted kiosks/clients and serve the API over TLS.
+- Tickets, failure buckets and reconnect state are per server process; there is
+  no Redis/session store. Multiple instances need the same `LIVE_TICKET_SECRET`,
+  sticky routing for tickets, and cannot resume a Gemini session across nodes.
+- The existing browser kiosk UI must call `/api/live/ticket` before opening
+  `/live`; it cannot connect directly anymore.
 - Medical reports are stored in a bounded in-memory map (last 200), not a database.
 - The Egyptian database contains company/price/package strings exactly as provided;
   missing values are surfaced as `Not available in database`, never guessed.
-- Live model IDs change over time. The model-chain + `GEMINI_LIVE_MODEL` override
-  is the supported way to adapt without code changes.
+- Live model IDs change over time. The model-chain + `GEMINI_LIVE_MODEL` /
+  `GEMINI_LIVE_MODELS` overrides are the supported way to adapt without code
+  changes.
 - Audio is raw PCM over WebSocket; there is no WebRTC path or echo cancellation in
   the terminal client. Headphones are recommended to avoid feedback.
 - The assistant is educational and never replaces a physician or pharmacist.
+
+---
+
+## Appendix A — Environment variables
+
+All are read from the server process environment (`.env` in development).
+`required` means the feature refuses to run without it.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GEMINI_API_KEY` | — (required for real voice) | Server-side Gemini key; never sent to clients |
+| `GEMINI_LIVE_MODEL` | unset | First Live model to try |
+| `GEMINI_LIVE_MODELS` | unset | Extra comma-separated fallback models, tried before built-ins |
+| `GEMINI_LIVE_VOICE` | `Zephyr` | Prebuilt native-audio voice |
+| `GEMINI_LIVE_LANGUAGE` | `ar` | Speech/transcription language hint |
+| `GEMINI_LIVE_BASE_URL` | unset | Server-to-server proxy/test endpoint |
+| `LIVE_ALLOW_BASE_URL_OVERRIDE` | `false` (non-production allows it) | Permit `GEMINI_LIVE_BASE_URL` in production |
+| `LIVE_REQUIRE_AUTH` | `true` | Authenticate `/live`; `false` is local-only |
+| `LIVE_ACCESS_TOKEN` | — (required when auth on, ≥16 chars) | Shared secret exchanged for tickets |
+| `LIVE_TICKET_SECRET` | derived from access token | Separate HMAC key for multi-instance tickets |
+| `LIVE_TICKET_TTL_MS` | `60000` | Ticket lifetime (clamped 500–300000 ms) |
+| `LIVE_BIND_TICKET_TO_IP` | `false` | Bind ticket to requesting IP |
+| `LIVE_TRUST_PROXY` | `false` | Honour `X-Forwarded-For` (trusted proxy only) |
+| `LIVE_ALLOWED_ORIGINS` | unset → same host only | Comma-separated browser origin allowlist |
+| `LIVE_ALLOW_QUERY_TOKEN` | `false` | Legacy `?access_token=` support (discouraged) |
+| `LIVE_AUTH_MAX_FAILURES` | `12` | Failed auth attempts per IP per 60 s |
+| `LIVE_AUTO_GREETING` | `true` | Send the approved greeting once per session |
+| `LIVE_VAD_SILENCE_MS` | `500` | End-of-speech silence threshold |
+| `LIVE_VAD_PREFIX_MS` | `20` | VAD prefix padding |
+| `LIVE_MAX_RECONNECT_ATTEMPTS` | `4` | Reconnect attempts after a failure |
+| `LIVE_CONNECT_TIMEOUT_MS` | `20000` | Initial Gemini Live connect timeout |
+| `LIVE_SESSION_ROTATE_MS` | `480000` (8 min; `0` disables) | Proactive session rotation |
+| `LIVE_TOOL_BLOCKING` | `true` | Use `BLOCKING` function calls on supported models |
+| `LIVE_EMERGENCY_NUDGE` | `true` | Transcript red-flag screening/nudge |
+| `PORT` | `3000` | HTTP + WebSocket port |
+| `APP_URL` | — | Existing app/self-referential URL |
+| `DR_DAWA_ACCESS_TOKEN` | unset | **Client only**: token used to fetch a ticket |
+| `DR_DAWA_WS_URL` | `ws://127.0.0.1:3000/live` | **Client only**: alternate WebSocket URL |
+| `VERBOSE_TESTS` | unset | Test harness: stream child-process output |

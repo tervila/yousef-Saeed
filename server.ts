@@ -28,6 +28,7 @@ import {
   getLiveAgentMetrics
 } from './src/server/liveAgent.ts';
 import { getMedicalReport, getPharmacyToolStats } from './src/server/pharmacyTools.ts';
+import { registerLiveAuthRoutes, getLiveAuthInfo } from './src/server/liveAuth.ts';
 
 const checkEmergencyWarningSigns = evaluateEmergencyRedFlags;
 
@@ -41,6 +42,9 @@ const server = http.createServer(app);
 const port = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '25mb' }));
+
+// Short-lived ticket exchange for the authenticated /live voice WebSocket.
+registerLiveAuthRoutes(app);
 
 // Initialize GoogleGenAI SDK clients (server-side only)
 const apiKey = process.env.GEMINI_API_KEY;
@@ -203,6 +207,7 @@ app.get('/api/status', (req, res) => {
     liveModelCandidates: live.modelCandidates,
     liveAgent: {
       ...live,
+      auth: getLiveAuthInfo(),
       metrics: getLiveAgentMetrics(),
       pharmacy: getPharmacyToolStats()
     },

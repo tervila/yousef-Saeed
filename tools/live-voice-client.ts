@@ -38,6 +38,8 @@ interface Options {
   say?: string;
   durationMs?: number;
   micDevice?: string;
+  token?: string;
+  audioCheck: boolean;
 }
 
 function parseArgs(argv: string[]): Options {
@@ -45,7 +47,9 @@ function parseArgs(argv: string[]): Options {
     url: process.env.DR_DAWA_WS_URL || 'ws://127.0.0.1:3000/live',
     text: false,
     noPlay: false,
-    statusOnly: false
+    statusOnly: false,
+    audioCheck: false,
+    token: process.env.DR_DAWA_ACCESS_TOKEN || undefined
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -68,6 +72,12 @@ function parseArgs(argv: string[]): Options {
         break;
       case '--status':
         options.statusOnly = true;
+        break;
+      case '--audio-check':
+        options.audioCheck = true;
+        break;
+      case '--token':
+        options.token = String(argv[++i] || '');
         break;
       case '--say':
         options.say = String(argv[++i] || '');
@@ -103,7 +113,9 @@ Dr. Dawa – terminal live voice client
   --save-audio <file.wav>   Save Dr. Dawa's 24 kHz PCM reply to a WAV file
   --no-play                 Do not play the reply audio
   --duration <seconds>      Exit automatically after N seconds
+  --token <secret>          Live access token (or set DR_DAWA_ACCESS_TOKEN)
   --status                  Print /api/status and exit
+  --audio-check             Check microphone/speaker tools and print setup help
   -h, --help                Show this help
 
 Commands while connected: /interrupt, /report <id>, /status, /exit
@@ -133,12 +145,129 @@ function truncate(value: string, max = 220): string {
   return value.length > max ? `${value.slice(0, max)}…` : value;
 }
 
-function httpStatusUrl(wsUrl: string): string {
+function httpOrigin(wsUrl: string): string {
   const url = new URL(wsUrl);
   url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:';
-  url.pathname = '/api/status';
+  url.pathname = '';
   url.search = '';
-  return url.toString();
+  url.hash = '';
+  return url.origin;
+}
+
+function httpStatusUrl(wsUrl: string): string {
+  return `${httpOrigin(wsUrl)}/api/status`;
+}
+
+async function fetchLiveTicket(wsUrl: string, token?: string): Promise<{ ticket: string | null; error?: string }> {
+  const origin = httpOrigin(wsUrl);
+
+  let authInfo: { required?: boolean; configured?: boolean } | null = null;
+  try {
+    const response = await fetch(`${origin}/api/live/auth-status`);
+    if (response.ok) authInfo = (await response.json()) as { required?: boolean; configured?: boolean };
+  } catch {
+    // Server unreachable or old build; the WebSocket error will explain it.
+    return { ticket: null };
+  }
+
+  if (!authInfo?.required) return { ticket: null };
+
+  if (!token) {
+    return {
+      ticket: null,
+      error:
+        'the server requires authentication. Set LIVE_ACCESS_TOKEN on the server and pass the same value with --token or DR_DAWA_ACCESS_TOKEN.'
+    };
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${origin}/api/live/ticket`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: '{}'
+    });
+  } catch (error: any) {
+    return { ticket: null, error: `could not reach the ticket endpoint (${error?.message || error}).` };
+  }
+
+  if (!response.ok) {
+    let detail = '';
+    try {
+      const data = (await response.json()) as { error?: string; message?: string };
+      detail = data.message || data.error || '';
+    } catch {
+      /* ignore */
+    }
+    if (response.status === 401) {
+      return { ticket: null, error: `the access token was rejected (401). ${detail}` };
+    }
+    if (response.status === 503) {
+      return {
+        ticket: null,
+        error: `server authentication is not configured (503). Set LIVE_ACCESS_TOKEN (at least 16 characters) and restart the server. ${detail}`
+      };
+    }
+    if (response.status === 429) {
+      return { ticket: null, error: 'too many failed authentication attempts. Wait one minute and try again.' };
+    }
+    return { ticket: null, error: `ticket request failed (${response.status}). ${detail}` };
+  }
+
+  const data = (await response.json()) as { ticket?: string };
+  if (!data.ticket) return { ticket: null, error: 'the server did not return a ticket.' };
+  return { ticket: data.ticket };
+}
+
+function audioCheck(): void {
+  console.log('\nDr. Dawa audio device check\n');
+  console.log(`Platform : ${process.platform} (${process.arch})`);
+  console.log(`Node     : ${process.version}`);
+  console.log(`Terminal : ${process.stdin.isTTY ? 'interactive' : 'not interactive (use a normal terminal window)'}\n`);
+
+  const microphoneTools = ['sox', 'rec', 'arecord'];
+  const playerTools = ['aplay', 'play', 'ffplay'];
+  const foundMic = microphoneTools.filter((tool) => which(tool));
+  const foundPlayer = playerTools.filter((tool) => which(tool));
+
+  console.log('Microphone capture tools:');
+  for (const tool of microphoneTools) console.log(`  ${which(tool) ? '✅' : '❌'} ${tool}`);
+  console.log('Speaker playback tools:');
+  for (const tool of playerTools) console.log(`  ${which(tool) ? '✅' : '❌'} ${tool}`);
+
+  console.log('');
+  if (foundMic.length === 0 || foundPlayer.length === 0) {
+    console.log('Install a recorder/player for your system:\n');
+    if (process.platform === 'darwin') {
+      console.log('  macOS:        brew install sox');
+      console.log('  Microphone:   System Settings → Privacy & Security → Microphone → allow Terminal');
+    } else if (process.platform === 'linux') {
+      console.log('  Debian/Ubuntu: sudo apt update && sudo apt install sox alsa-utils');
+      console.log('  Fedora:        sudo dnf install sox alsa-utils');
+      console.log('  Then test:     arecord -d 3 -f S16_LE -r 16000 -c 1 test.wav && aplay test.wav');
+    } else {
+      console.log('  Windows: use WSL2 with PulseAudio, or use a recorded WAV:');
+      console.log('           npm run agent:voice -- --input question.wav --save-audio reply.wav');
+    }
+    console.log('');
+    console.log('You can still use Dr. Dawa without any audio device:');
+    console.log('  npm run agent:voice -- --text                          (type instead of talk)');
+    console.log('  npm run agent:voice -- --input question.wav --save-audio reply.wav');
+    console.log('  npm run agent:voice -- --no-play --save-audio reply.wav');
+  } else {
+    console.log(`Ready: microphone via ${foundMic[0]}, playback via ${foundPlayer[0]}.`);
+    console.log('Tip: headphones reduce echo and make interruptions/barge-in behave better.');
+  }
+  console.log('');
+}
+
+function installHint(kind: 'microphone' | 'player'): string {
+  if (process.platform === 'darwin') return 'Install sox with: brew install sox';
+  if (process.platform === 'linux') return 'Install sox/alsa-utils with: sudo apt install sox alsa-utils';
+  return 'On Windows use WSL2 with PulseAudio, or use --input/--save-audio with WAV files.';
 }
 
 async function printStatus(wsUrl: string): Promise<void> {
@@ -292,7 +421,8 @@ class AudioOutput {
       if (!detected) {
         if (!this.warned) {
           this.warned = true;
-          log('⚠️', 'No audio player found (aplay/play/ffplay). Use --save-audio to keep the reply.');
+          log('⚠️', `No audio player found (aplay/play/ffplay). ${installHint('player')}`);
+          log('ℹ️', 'Use --save-audio reply.wav to keep Dr. Dawa\'s spoken reply as a file.');
         }
         return;
       }
@@ -340,6 +470,7 @@ class AudioOutput {
 
 class MicrophoneCapture {
   private child: ChildProcess | null = null;
+  private stopping = false;
   private readonly chunkBytes = 3200; // 100 ms of 16 kHz 16-bit mono
   private accumulator = Buffer.alloc(0);
 
@@ -367,14 +498,23 @@ class MicrophoneCapture {
     }
 
     if (!command) {
-      log('🎤', 'No microphone tool found (sox/rec/arecord). Falling back to text mode.');
+      log('🎤', `No microphone tool found (sox/rec/arecord). ${installHint('microphone')}`);
+      log('🎤', 'Falling back to text mode. Run with --audio-check for full device diagnostics.');
       return false;
     }
 
     this.child = spawn(command, args, { stdio: ['ignore', 'pipe', 'ignore'] });
     this.child.stdout?.on('data', (data: Buffer) => this.consume(data));
-    this.child.on('error', (error) => log('🎤', `microphone error: ${error.message}`));
+    this.child.on('error', (error) => {
+      if (!this.stopping) log('🎤', `microphone error: ${error.message}. ${installHint('microphone')}`);
+    });
+    this.child.on('exit', (code) => {
+      if (!this.stopping && code && code !== 0) {
+        log('⚠️', `microphone process stopped (exit ${code}). Check the device/permissions, or use --text/--input.`);
+      }
+    });
     log('🎤', `listening via ${command}. Speak naturally, just like ChatGPT voice mode.`);
+    log('🎧', 'use headphones to avoid echo and get reliable barge-in');
     return true;
   }
 
@@ -390,6 +530,7 @@ class MicrophoneCapture {
   }
 
   stop(): void {
+    this.stopping = true;
     if (this.child) {
       try {
         this.child.kill('SIGTERM');
@@ -441,6 +582,25 @@ async function main(): Promise<void> {
   if (options.statusOnly) {
     await printStatus(options.url);
     return;
+  }
+
+  if (options.audioCheck) {
+    audioCheck();
+    return;
+  }
+
+  const auth = await fetchLiveTicket(options.url, options.token);
+  if (auth.error) {
+    console.error(`\n🔐 Authentication problem: ${auth.error}\n`);
+    process.exit(2);
+  }
+  if (auth.ticket) {
+    const url = new URL(options.url);
+    url.searchParams.set('ticket', auth.ticket);
+    options.url = url.toString();
+    log('🔐', 'authenticated with a short-lived, single-use session ticket');
+  } else if (options.token) {
+    log('ℹ️', 'a token was supplied, but the server does not require authentication.');
   }
 
   console.log(`
@@ -597,7 +757,17 @@ connecting to ${options.url}
 
   socket.on('error', (error: Error) => {
     log('❌', `WebSocket error: ${error.message}`);
-    log('ℹ️', 'Is the Dr. Dawa server running? npm run dev');
+    if (/401|Unauthorized/i.test(error.message)) {
+      log('🔐', 'Authentication failed. Set LIVE_ACCESS_TOKEN on the server and pass the same value with --token or DR_DAWA_ACCESS_TOKEN.');
+    } else if (/403|Forbidden/i.test(error.message)) {
+      log('🔐', 'This origin is not allowed. Add it to LIVE_ALLOWED_ORIGINS on the server.');
+    } else if (/429|Too Many Requests/i.test(error.message)) {
+      log('🔐', 'Too many authentication attempts. Wait one minute and try again.');
+    } else if (/503|Service Unavailable/i.test(error.message)) {
+      log('🔐', 'Server authentication is not configured. Set LIVE_ACCESS_TOKEN (16+ characters) and restart.');
+    } else {
+      log('ℹ️', 'Is the Dr. Dawa server running? npm run dev');
+    }
     finalizeAndExit(1);
   });
 

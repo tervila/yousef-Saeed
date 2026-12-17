@@ -13,6 +13,7 @@
  */
 
 import type http from 'http';
+import type { IncomingMessage } from 'http';
 import {
   GoogleGenAI,
   Modality,
@@ -35,6 +36,10 @@ import {
   type ToolOutcome
 } from './pharmacyTools.ts';
 import { evaluateEmergencyRedFlags } from '../data/egyptianDrugDatabase.ts';
+import {
+  authenticateWebSocketUpgrade,
+  rejectWebSocketUpgrade
+} from './liveAuth.ts';
 
 // ---------------------------------------------------------------------------
 // Configuration (all server-side, env driven)
@@ -45,9 +50,8 @@ const DEFAULT_LIVE_MODELS = [
   'gemini-4-live',
   // Documented GA low-latency Live model.
   'gemini-3.8-live',
-  // Older preview identifiers kept as graceful fallbacks.
-  'gemini-3.1-flash-live-preview',
-  'gemini-2.5-flash-native-audio-preview-12-2025'
+  // Stable Live alias kept as a last-resort fallback.
+  'gemini-live-1'
 ];
 
 function envFlag(name: string, fallback: boolean): boolean {
@@ -61,9 +65,21 @@ function envNumber(name: string, fallback: number): number {
   return Number.isFinite(value) && value > 0 ? value : fallback;
 }
 
+/** Like envNumber but 0 is a valid value (used to disable a feature). */
+function envDuration(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
 export function resolveLiveModelCandidates(): string[] {
   const preferred = (process.env.GEMINI_LIVE_MODEL || '').trim();
-  const candidates = [preferred, ...DEFAULT_LIVE_MODELS].filter((model) => model.length > 0);
+  const listed = (process.env.GEMINI_LIVE_MODELS || '')
+    .split(',')
+    .map((model) => model.trim())
+    .filter(Boolean);
+  const candidates = [preferred, ...listed, ...DEFAULT_LIVE_MODELS].filter((model) => model.length > 0);
   return Array.from(new Set(candidates));
 }
 
@@ -77,6 +93,10 @@ const TOOL_BLOCKING_ENABLED = envFlag('LIVE_TOOL_BLOCKING', true);
 const MAX_RECONNECT_ATTEMPTS = envNumber('LIVE_MAX_RECONNECT_ATTEMPTS', 4);
 const CONNECT_TIMEOUT_MS = envNumber('LIVE_CONNECT_TIMEOUT_MS', 20000);
 const MAX_PENDING_AUDIO_CHUNKS = 100;
+// Native-audio Live sessions have a default maximum duration (~10 minutes).
+// Rotate proactively through session resumption so a consultation can continue.
+const SESSION_ROTATE_MS = envDuration('LIVE_SESSION_ROTATE_MS', 8 * 60 * 1000);
+const LIVE_PATH = '/live';
 
 const GREETING_INSTRUCTION =
   'تعليمات تشغيل داخلية غير صوتية: المريض بدأ مكالمة صوتية الآن. لا تنطق هذا النص حرفياً. ' +
@@ -143,7 +163,8 @@ export function getLiveAgentInfo() {
     autoGreeting: AUTO_GREETING,
     tools: [...LIVE_TOOL_NAMES],
     transport: 'websocket' as const,
-    path: '/live',
+    path: LIVE_PATH,
+    sessionRotateMs: SESSION_ROTATE_MS,
     inputAudio: 'audio/pcm;rate=16000 (16-bit LE mono)',
     outputAudio: 'audio/pcm;rate=24000 (16-bit LE mono)',
     testBaseUrlOverride: Boolean(process.env.GEMINI_LIVE_BASE_URL)
@@ -164,8 +185,17 @@ function createLiveClient(): GoogleGenAI | null {
 
   // Server-to-server override (enterprise proxy / offline test harness).
   // It never reaches the browser, and the API key is still server-side only.
-  if (process.env.GEMINI_LIVE_BASE_URL) {
-    httpOptions.baseUrl = process.env.GEMINI_LIVE_BASE_URL;
+  // In production the override is ignored unless explicitly enabled, so a stray
+  // environment variable cannot redirect the API key to a third-party host.
+  const baseUrlOverride = (process.env.GEMINI_LIVE_BASE_URL || '').trim();
+  const overrideAllowed =
+    process.env.LIVE_ALLOW_BASE_URL_OVERRIDE === 'true' || process.env.NODE_ENV !== 'production';
+  if (baseUrlOverride && overrideAllowed) {
+    httpOptions.baseUrl = baseUrlOverride;
+  } else if (baseUrlOverride) {
+    console.warn(
+      '[live] GEMINI_LIVE_BASE_URL is set but ignored in production. Set LIVE_ALLOW_BASE_URL_OVERRIDE=true only for a trusted proxy or the offline test suite.'
+    );
   }
 
   return new GoogleGenAI({
@@ -263,6 +293,7 @@ export class LiveVoiceSession {
   private reconnectAttempts = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private greetingSent = false;
+  private resumedHandleRejected = false;
   private modelSpeaking = false;
   private resumptionHandle: string | undefined;
   private cancelledToolIds = new Set<string>();
@@ -270,6 +301,8 @@ export class LiveVoiceSession {
   private toolCallSequence = 0;
   private lastEmergencyNudgeAt = 0;
   private heartbeat: NodeJS.Timeout | null = null;
+  private sessionRotateTimer: NodeJS.Timeout | null = null;
+  private inFlightToolIds = new Set<string>();
   private lastUserTranscript = '';
 
   constructor(client: WsWebSocket, ai: GoogleGenAI | null) {
@@ -411,6 +444,7 @@ export class LiveVoiceSession {
         this.connecting = false;
         this.reconnecting = false;
         this.reconnectAttempts = 0;
+        this.resumedHandleRejected = false;
 
         this.send({
           status: 'connected',
@@ -431,8 +465,9 @@ export class LiveVoiceSession {
           this.sendAudioToGemini(chunk);
         }
 
+        this.scheduleSessionRotation(generation);
+
         if (AUTO_GREETING && !this.greetingSent) {
-          this.greetingSent = true;
           setTimeout(() => {
             if (this.closedByClient || generation !== this.generation || !this.session) return;
             try {
@@ -440,6 +475,8 @@ export class LiveVoiceSession {
                 turns: [{ role: 'user', parts: [{ text: GREETING_INSTRUCTION }] }],
                 turnComplete: true
               });
+              // Mark only after a successful send so a failure can be retried.
+              this.greetingSent = true;
               console.log(`[live:${this.sessionId}] greeting turn sent`);
             } catch (error: any) {
               console.warn(`[live:${this.sessionId}] failed to send greeting:`, error?.message);
@@ -465,6 +502,21 @@ export class LiveVoiceSession {
     this.connecting = false;
 
     if (this.closedByClient) return;
+
+    // A resumption handle can expire or be rejected after a provider-side
+    // restart. Retry once from a clean context instead of failing forever.
+    if (this.resumptionHandle && !fatalAuthError && !this.resumedHandleRejected) {
+      console.warn(`[live:${this.sessionId}] resumption handle rejected; retrying with a fresh session`);
+      this.resumedHandleRejected = true;
+      this.resumptionHandle = undefined;
+      this.send({
+        status: 'warning',
+        code: 'resumption_handle_reset',
+        message: 'The saved voice session expired; starting a fresh session.'
+      });
+      void this.connectToGemini();
+      return;
+    }
 
     metrics.totalErrors += 1;
     this.send({
@@ -526,6 +578,30 @@ export class LiveVoiceSession {
     }, delayMs);
   }
 
+  private clearSessionRotation(): void {
+    if (this.sessionRotateTimer) {
+      clearTimeout(this.sessionRotateTimer);
+      this.sessionRotateTimer = null;
+    }
+  }
+
+  private scheduleSessionRotation(generation: number, delayMs = SESSION_ROTATE_MS): void {
+    this.clearSessionRotation();
+    if (delayMs <= 0 || this.closedByClient) return;
+    this.sessionRotateTimer = setTimeout(() => {
+      this.sessionRotateTimer = null;
+      if (this.closedByClient || generation !== this.generation || !this.session) return;
+      if (this.modelSpeaking || this.inFlightToolIds.size > 0) {
+        // Never cut off the patient's answer or a backend lookup.
+        this.scheduleSessionRotation(generation, 30000);
+        return;
+      }
+      console.log(`[live:${this.sessionId}] rotating Gemini Live session before the provider limit`);
+      this.invalidateSessionForReconnect('scheduled_rotation');
+    }, delayMs);
+    this.sessionRotateTimer.unref?.();
+  }
+
   private handleGeminiClose(generation: number, event: any): void {
     if (generation !== this.generation) return;
     if (this.closedByClient) return;
@@ -580,6 +656,13 @@ export class LiveVoiceSession {
     if (message.toolCallCancellation?.ids?.length) {
       for (const id of message.toolCallCancellation.ids) {
         if (id) this.cancelledToolIds.add(id);
+      }
+      // Bound memory if the provider ever sends cancellations for calls that
+      // never reach the client.
+      while (this.cancelledToolIds.size > 200) {
+        const oldest = this.cancelledToolIds.values().next().value;
+        if (!oldest) break;
+        this.cancelledToolIds.delete(oldest);
       }
     }
 
@@ -689,61 +772,70 @@ export class LiveVoiceSession {
     const id = functionCall.id || `srv-${++this.toolCallSequence}`;
     const args = (functionCall.args || {}) as Record<string, unknown>;
 
-    metrics.totalToolCalls += 1;
-    metrics.toolCallsByName[name] = (metrics.toolCallsByName[name] || 0) + 1;
-
-    console.log(`[live:${this.sessionId}] tool call: ${name} ${JSON.stringify(args).slice(0, 240)}`);
-
-    this.send({ type: 'toolCall', id, name, args });
-
-    if (this.cancelledToolIds.has(id)) {
-      this.cancelledToolIds.delete(id);
-      this.send({ type: 'toolCancelled', id, name });
-      return;
-    }
-
-    const outcome = await executePharmacyTool(name, args, {
-      sessionId: this.sessionId,
-      userTranscript: this.lastUserTranscript
-    });
-
-    if (this.closedByClient || generation !== this.generation || !this.session) {
-      return;
-    }
-    if (this.cancelledToolIds.has(id)) {
-      this.cancelledToolIds.delete(id);
-      this.send({ type: 'toolCancelled', id, name });
-      return;
-    }
-
-    const functionResponse: FunctionResponse = {
-      id,
-      name,
-      response: outcome as Record<string, unknown>,
-      ...(modelSupportsBlockingTools(this.currentModel)
-        ? { scheduling: FunctionResponseScheduling.INTERRUPT }
-        : {})
-    };
+    if (this.inFlightToolIds.has(id)) return;
+    this.inFlightToolIds.add(id);
 
     try {
-      this.session.sendToolResponse({ functionResponses: [functionResponse] });
-    } catch (error: any) {
-      console.warn(`[live:${this.sessionId}] sendToolResponse failed:`, error?.message);
-      this.send({
-        status: 'warning',
-        code: 'tool_response_failed',
-        message: 'Tool result could not be delivered to Gemini.'
-      });
-      return;
-    }
+      metrics.totalToolCalls += 1;
+      metrics.toolCallsByName[name] = (metrics.toolCallsByName[name] || 0) + 1;
 
-    this.send({
-      type: 'toolResult',
-      id,
-      name,
-      status: outcome.status,
-      summary: summarizeToolOutcome(outcome)
-    });
+      console.log(`[live:${this.sessionId}] tool call: ${name} ${JSON.stringify(args).slice(0, 240)}`);
+
+      this.send({ type: 'toolCall', id, name, args });
+
+      if (this.cancelledToolIds.has(id)) {
+        this.cancelledToolIds.delete(id);
+        this.send({ type: 'toolCancelled', id, name });
+        return;
+      }
+
+      const outcome = await executePharmacyTool(name, args, {
+        sessionId: this.sessionId,
+        userTranscript: this.lastUserTranscript
+      });
+
+      if (this.closedByClient || generation !== this.generation || !this.session) {
+        return;
+      }
+      if (this.cancelledToolIds.has(id)) {
+        this.cancelledToolIds.delete(id);
+        this.send({ type: 'toolCancelled', id, name });
+        return;
+      }
+
+      const functionResponse: FunctionResponse = {
+        id,
+        name,
+        response: outcome as Record<string, unknown>,
+        ...(modelSupportsBlockingTools(this.currentModel)
+          ? { scheduling: FunctionResponseScheduling.SCHEDULING_UNSPECIFIED }
+          : {})
+      };
+      // For blocking tools the response itself resumes generation; INTERRUPT is
+      // only meaningful for NON_BLOCKING calls, so it is deliberately omitted.
+
+      try {
+        this.session.sendToolResponse({ functionResponses: [functionResponse] });
+      } catch (error: any) {
+        console.warn(`[live:${this.sessionId}] sendToolResponse failed:`, error?.message);
+        this.send({
+          status: 'warning',
+          code: 'tool_response_failed',
+          message: 'Tool result could not be delivered to Gemini.'
+        });
+        return;
+      }
+
+      this.send({
+        type: 'toolResult',
+        id,
+        name,
+        status: outcome.status,
+        summary: summarizeToolOutcome(outcome)
+      });
+    } finally {
+      this.inFlightToolIds.delete(id);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -871,6 +963,7 @@ export class LiveVoiceSession {
   private invalidateSessionForReconnect(reason: string): void {
     if (this.reconnecting) return;
 
+    this.clearSessionRotation();
     const old = this.session;
     this.session = null;
     this.modelSpeaking = false;
@@ -913,6 +1006,7 @@ export class LiveVoiceSession {
       clearInterval(this.heartbeat);
       this.heartbeat = null;
     }
+    this.clearSessionRotation();
 
     const session = this.session;
     this.session = null;
@@ -958,9 +1052,46 @@ function summarizeToolOutcome(outcome: ToolOutcome): Record<string, unknown> {
 let attached = false;
 
 export function attachLiveVoiceServer(server: http.Server): WebSocketServer {
-  const wss = new WebSocketServer({ server, path: '/live' });
+  const wss = new WebSocketServer({ noServer: true });
+
+  // Authenticate before the WebSocket handshake so unauthenticated clients get
+  // a proper HTTP 401/403/503/429 and never reach the agent code.
+  server.on('upgrade', (request: IncomingMessage, socket, head) => {
+    let url: URL;
+    try {
+      url = new URL(request.url || '/', 'http://localhost');
+    } catch {
+      socket.destroy();
+      return;
+    }
+
+    if (url.pathname !== LIVE_PATH) {
+      socket.destroy();
+      return;
+    }
+
+    socket.on('error', () => {
+      /* client aborted during the handshake */
+    });
+
+    const auth = authenticateWebSocketUpgrade(request, url);
+    if (!auth.ok) {
+      console.warn(
+        `[live] rejected unauthenticated upgrade from ${request.socket.remoteAddress || 'unknown'} (${auth.code})`
+      );
+      rejectWebSocketUpgrade(socket, auth.status, auth.code, auth.message);
+      return;
+    }
+
+    wss.handleUpgrade(request, socket, head, (ws: WsWebSocket) => {
+      (ws as WsWebSocket & { __drDawaAuthMode?: string }).__drDawaAuthMode = auth.mode;
+      wss.emit('connection', ws, request);
+    });
+  });
 
   wss.on('connection', (socket: WsWebSocket) => {
+    const authMode = (socket as WsWebSocket & { __drDawaAuthMode?: string }).__drDawaAuthMode || 'unknown';
+    console.log(`[live] client authenticated (mode=${authMode})`);
     const ai = createLiveClient();
     const session = new LiveVoiceSession(socket, ai);
     void session.start();
@@ -972,7 +1103,7 @@ export function attachLiveVoiceServer(server: http.Server): WebSocketServer {
 
   attached = true;
   console.log(
-    `[live] Dr. Dawa real-time voice agent attached at /live (models: ${resolveLiveModelCandidates().join(' → ')}, voice: ${LIVE_VOICE})`
+    `[live] Dr. Dawa real-time voice agent attached at ${LIVE_PATH} (models: ${resolveLiveModelCandidates().join(' → ')}, voice: ${LIVE_VOICE}, rotate=${SESSION_ROTATE_MS ? `${Math.round(SESSION_ROTATE_MS / 1000)}s` : 'off'})`
   );
   return wss;
 }

@@ -10,8 +10,10 @@
  *
  * What this proves: connection setup, greeting, audio uplink/downlink framing,
  * VAD barge-in signalling, function calling, backend execution, tool-response
- * plumbing, safety gates, session resumption/reconnection, missing-key and
- * unreachable-provider handling, and that the API key never reaches the client.
+ * plumbing, safety gates, session resumption/reconnection, scheduled rotation,
+ * ticket authentication (including expiry, replay, origin and rate limiting),
+ * missing-key and unreachable-provider handling, and that neither the API key
+ * nor the access token reaches the client, logs or the test report.
  *
  * What it cannot prove: real Gemini audio quality, real Egyptian-Arabic speech
  * understanding and model-driven tool decisions. Those require a real
@@ -34,6 +36,16 @@ const MOCK_PORT = 3100;
 const APP_PORT = 3101;
 const NO_KEY_PORT = 3102;
 const DEAD_GEMINI_PORT = 3103;
+const EXPIRY_PORT = 3104;
+const MISCONFIG_PORT = 3105;
+const NOAUTH_PORT = 3106;
+const ROTATE_PORT = 3107;
+const RATE_PORT = 3108;
+
+// Deliberately fake credentials used only by this offline suite. If any of
+// these strings show up in a client payload, log line or report, a check fails.
+const TEST_LIVE_TOKEN = 'live-test-access-token-9f3c2a7b-do-not-leak';
+const WRONG_LIVE_TOKEN = 'wrong-live-token-0000000000000000';
 const ARTIFACT_PATH = path.join(ROOT, 'tools', 'live-agent-test-report.json');
 
 // ---------------------------------------------------------------------------
@@ -122,8 +134,12 @@ class TestClient {
     });
   }
 
-  static async connect(url: string, timeoutMs = 8000): Promise<TestClient> {
-    const ws = new WebSocket(url);
+  static async connect(
+    url: string,
+    options: { timeoutMs?: number; headers?: Record<string, string> } = {}
+  ): Promise<TestClient> {
+    const timeoutMs = options.timeoutMs ?? 8000;
+    const ws = new WebSocket(url, { headers: options.headers });
     const client = new TestClient(ws);
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`WS connect timeout: ${url}`)), timeoutMs);
@@ -291,6 +307,95 @@ async function invokeToolViaAgent(
 }
 
 // ---------------------------------------------------------------------------
+// Authentication helpers
+// ---------------------------------------------------------------------------
+
+interface TicketResponse {
+  status: number;
+  json: any;
+  text: string;
+}
+
+async function postTicket(
+  port: number,
+  token: string,
+  extraHeaders: Record<string, string> = {}
+): Promise<TicketResponse> {
+  const response = await fetch(`http://127.0.0.1:${port}/api/live/ticket`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: token ? `Bearer ${token}` : '',
+      ...extraHeaders
+    },
+    body: '{}'
+  });
+  const text = await response.text();
+  let json: any = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    /* non-JSON error body */
+  }
+  return { status: response.status, json, text };
+}
+
+async function getTicket(port: number, token: string): Promise<string> {
+  const response = await postTicket(port, token);
+  if (response.status !== 200 || !response.json?.ticket) {
+    throw new Error(`ticket request failed: HTTP ${response.status} ${response.text.slice(0, 200)}`);
+  }
+  return response.json.ticket as string;
+}
+
+async function connectAuthorized(
+  port: number,
+  options: { token?: string; headers?: Record<string, string> } = {}
+): Promise<TestClient> {
+  const ticket = await getTicket(port, options.token ?? TEST_LIVE_TOKEN);
+  const url = new URL(`ws://127.0.0.1:${port}/live`);
+  url.searchParams.set('ticket', ticket);
+  return TestClient.connect(url.toString(), { headers: options.headers });
+}
+
+/**
+ * Connect and return whatever the server answered to the HTTP upgrade.
+ * The `ws` client emits `unexpected-response` (not `error`) for non-101
+ * responses, so both paths are handled and settled exactly once.
+ */
+async function expectUpgradeRejected(
+  url: string,
+  expectedStatus: number,
+  headers?: Record<string, string>
+): Promise<string> {
+  return new Promise<string>((resolve) => {
+    const ws = new WebSocket(url, { headers });
+    let settled = false;
+    const finish = (message: string): void => {
+      if (settled) return;
+      settled = true;
+      try {
+        ws.terminate();
+      } catch {
+        /* ignore */
+      }
+      resolve(message);
+    };
+    ws.on('unexpected-response', (_request, response) => {
+      let body = '';
+      response.on('data', (chunk: Buffer) => {
+        body += chunk.toString();
+      });
+      response.on('end', () => finish(`HTTP ${response.statusCode} ${body}`));
+      setTimeout(() => finish(`HTTP ${response.statusCode} ${body}`), 1000);
+    });
+    ws.on('open', () => finish('OPENED_UNEXPECTEDLY'));
+    ws.on('error', (error) => finish(`ERROR ${error.message}`));
+    setTimeout(() => finish(`TIMEOUT (expected HTTP ${expectedStatus})`), 5000);
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Main test suite
 // ---------------------------------------------------------------------------
 
@@ -316,7 +421,12 @@ async function main(): Promise<void> {
       GEMINI_LIVE_VOICE: 'Zephyr',
       GEMINI_LIVE_LANGUAGE: 'ar',
       LIVE_VAD_SILENCE_MS: '500',
-      LIVE_MAX_RECONNECT_ATTEMPTS: '3'
+      LIVE_MAX_RECONNECT_ATTEMPTS: '3',
+      LIVE_ALLOW_BASE_URL_OVERRIDE: 'true',
+      LIVE_ACCESS_TOKEN: TEST_LIVE_TOKEN,
+      LIVE_TICKET_TTL_MS: '30000',
+      LIVE_SESSION_ROTATE_MS: '0',
+      LIVE_AUTO_GREETING: 'true'
     });
     servers.push(app);
     await app.start();
@@ -348,21 +458,90 @@ async function main(): Promise<void> {
       'scanned /api/status body for the key'
     );
 
+    check(
+      '/api/status reports live authentication as required and configured',
+      status.json?.liveAgent?.auth?.required === true && status.json?.liveAgent?.auth?.configured === true,
+      JSON.stringify(status.json?.liveAgent?.auth || {})
+    );
+    check(
+      'Status payload contains no live access token',
+      !status.text.includes(TEST_LIVE_TOKEN),
+      'scanned /api/status body for the token'
+    );
+
     // ---------------------------------------------------------------------
-    section('2. WebSocket session + Gemini Live handshake');
+    section('2. /live authentication (short-lived ticket exchange)');
     // ---------------------------------------------------------------------
-    client = await TestClient.connect(`ws://127.0.0.1:${APP_PORT}/live`);
+    const noTicket = await expectUpgradeRejected(`ws://127.0.0.1:${APP_PORT}/live`, 401);
+    check('Unauthenticated /live connection is rejected', noTicket.includes('401'), noTicket.slice(0, 160));
+
+    const badTicket = await expectUpgradeRejected(
+      `ws://127.0.0.1:${APP_PORT}/live?ticket=forged-ticket-value`,
+      401
+    );
+    check('Forged ticket is rejected', badTicket.includes('401'), badTicket.slice(0, 160));
+
+    const wrongToken = await postTicket(APP_PORT, WRONG_LIVE_TOKEN);
+    check(
+      'Wrong access token is rejected at the ticket endpoint',
+      wrongToken.status === 401,
+      `HTTP ${wrongToken.status} ${wrongToken.text.slice(0, 120)}`
+    );
+
+    const missingToken = await postTicket(APP_PORT, '');
+    check(
+      'Missing access token is rejected at the ticket endpoint',
+      missingToken.status === 401,
+      `HTTP ${missingToken.status} ${missingToken.text.slice(0, 120)}`
+    );
+
+    const ticketResponse = await postTicket(APP_PORT, TEST_LIVE_TOKEN);
+    check(
+      'Valid access token issues a short-lived ticket',
+      ticketResponse.status === 200 &&
+        typeof ticketResponse.json?.ticket === 'string' &&
+        ticketResponse.json?.wsPath === '/live' &&
+        ticketResponse.json?.expiresInMs <= 30000,
+      `HTTP ${ticketResponse.status}, ticket length ${String(ticketResponse.json?.ticket || '').length}, expiresInMs ${ticketResponse.json?.expiresInMs}`
+    );
+
+    const evilOriginTicket = await getTicket(APP_PORT, TEST_LIVE_TOKEN);
+    const evilOrigin = await expectUpgradeRejected(
+      `ws://127.0.0.1:${APP_PORT}/live?ticket=${encodeURIComponent(evilOriginTicket)}`,
+      403,
+      { Origin: 'https://evil.example' }
+    );
+    check('Cross-origin browser upgrade is rejected', evilOrigin.includes('403'), evilOrigin.slice(0, 160));
+
+    const singleUseTicket = await getTicket(APP_PORT, TEST_LIVE_TOKEN);
+    const firstUse = await TestClient.connect(
+      `ws://127.0.0.1:${APP_PORT}/live?ticket=${encodeURIComponent(singleUseTicket)}`
+    );
+    firstUse.close();
+    await sleep(200);
+    const secondUse = await expectUpgradeRejected(
+      `ws://127.0.0.1:${APP_PORT}/live?ticket=${encodeURIComponent(singleUseTicket)}`,
+      401
+    );
+    check('Tickets are single-use (replay is rejected)', secondUse.includes('401'), secondUse.slice(0, 160));
+
+    // ---------------------------------------------------------------------
+    section('3. WebSocket session + Gemini Live handshake');
+    // ---------------------------------------------------------------------
+    client = await connectAuthorized(APP_PORT);
     const connected = await client.waitFor((message) => message.status === 'connected', {
       timeoutMs: 25000,
       label: 'agent connected status'
     });
+    // The main session is the newest Gemini connection once setup completes.
+    const mainConnectionIndex = mock.state.connections.length - 1;
     check('Agent opens a Gemini Live session', connected?.mode === 'gemini-live', JSON.stringify(connected));
     check('Configured model was used', connected?.model === 'gemini-3.8-live', String(connected?.model));
 
-    await waitFor(() => mock!.state.connections.length >= 1 && Boolean(mock!.state.connections[0].setup), {
+    await waitFor(() => mock!.state.connections.length > mainConnectionIndex && Boolean(mock!.state.connections[mainConnectionIndex].setup), {
       label: 'mock received Gemini setup'
     });
-    const setup = mock.state.connections[0].setup;
+    const setup = mock.state.connections[mainConnectionIndex].setup;
 
     check(
       'Gemini setup requests native audio output only',
@@ -407,7 +586,7 @@ async function main(): Promise<void> {
     );
 
     // ---------------------------------------------------------------------
-    section('3. Automatic greeting + native audio downlink');
+    section('4. Automatic greeting + native audio downlink');
     // ---------------------------------------------------------------------
     const greetingTranscript = await client.waitFor(
       (message) => typeof message.outputTranscript === 'string' && message.outputTranscript.includes('دكتور دواء'),
@@ -425,16 +604,16 @@ async function main(): Promise<void> {
     );
 
     // ---------------------------------------------------------------------
-    section('4. Microphone audio uplink');
+    section('5. Microphone audio uplink');
     // ---------------------------------------------------------------------
     const uplink = pcm16k(100, 440);
     const uplinkBase64 = uplink.toString('base64');
     client.send({ audio: uplinkBase64 });
-    await waitFor(() => mock!.state.connections[0].audioChunks.some((chunk) => chunk.data === uplinkBase64), {
+    await waitFor(() => mock!.state.connections[mainConnectionIndex].audioChunks.some((chunk) => chunk.data === uplinkBase64), {
       timeoutMs: 5000,
       label: 'Gemini received microphone audio'
     });
-    const uplinkChunk = mock.state.connections[0].audioChunks.find((chunk) => chunk.data === uplinkBase64);
+    const uplinkChunk = mock.state.connections[mainConnectionIndex].audioChunks.find((chunk) => chunk.data === uplinkBase64);
     check('Microphone PCM reaches Gemini Live unchanged', Boolean(uplinkChunk), `${uplink.length} bytes`);
     check(
       'Audio is labelled 16 kHz PCM, mono',
@@ -443,7 +622,7 @@ async function main(): Promise<void> {
     );
 
     // ---------------------------------------------------------------------
-    section('5. Pharmaceutical tool calling (real database)');
+    section('6. Pharmaceutical tool calling (real database)');
     // ---------------------------------------------------------------------
     const search = await invokeToolViaAgent(client, mock, 'search_medicines', { query: 'panadol', limit: 2 });
     const searchPayload = search.response?.response || {};
@@ -500,7 +679,7 @@ async function main(): Promise<void> {
     );
 
     // ---------------------------------------------------------------------
-    section('6. Medical safety gates');
+    section('7. Medical safety gates');
     // ---------------------------------------------------------------------
     const missing = await invokeToolViaAgent(client, mock, 'get_otc_recommendations', {
       symptoms: ['صداع'],
@@ -587,7 +766,7 @@ async function main(): Promise<void> {
     );
 
     // ---------------------------------------------------------------------
-    section('7. Medical report generation');
+    section('8. Medical report generation');
     // ---------------------------------------------------------------------
     const report = await invokeToolViaAgent(client, mock, 'generate_medical_report', {
       patient_question: 'صداع مستمر بقاله يومين مع سخونية خفيفة',
@@ -621,7 +800,7 @@ async function main(): Promise<void> {
     }
 
     // ---------------------------------------------------------------------
-    section('8. Interruption (barge-in)');
+    section('9. Interruption (barge-in)');
     // ---------------------------------------------------------------------
     const interruptStart = client.messages.length;
     client.send({ type: 'clientContent', text: 'INTERRUPT' });
@@ -648,7 +827,7 @@ async function main(): Promise<void> {
     );
 
     // ---------------------------------------------------------------------
-    section('9. Tool-call cancellation');
+    section('10. Tool-call cancellation');
     // ---------------------------------------------------------------------
     const cancellationStart = mock.state.toolResponses.length;
     const cancelledClientStart = client.messages.length;
@@ -670,7 +849,7 @@ async function main(): Promise<void> {
     );
 
     // ---------------------------------------------------------------------
-    section('10. Session resumption / reconnection (goAway)');
+    section('11. Session resumption / reconnection (goAway)');
     // ---------------------------------------------------------------------
     const greetingCountBefore = mock.state.greetingNudges;
     const reconnectStart = client.messages.length;
@@ -690,11 +869,15 @@ async function main(): Promise<void> {
     check('Agent reconnects automatically', Boolean(reconnected), String(reconnected?.model));
     check('Reconnected session reports resumption', reconnected?.resumed === true);
 
-    await waitFor(() => mock!.state.connections.length >= 2, { timeoutMs: 10000, label: 'second Gemini connection' });
-    const resumedSetup = mock.state.connections[1]?.setup;
+    await waitFor(() => mock!.state.connections.length > mainConnectionIndex + 1, {
+      timeoutMs: 10000,
+      label: 'second Gemini connection'
+    });
+    const resumedSetup = mock.state.connections[mainConnectionIndex + 1]?.setup;
+    const expectedAwayHandle = [...mock.state.resumptionHandles].reverse().find((handle) => handle.startsWith('resume-away-'));
     check(
       'Session resumption handle is sent to Gemini',
-      resumedSetup?.sessionResumption?.handle === 'resume-handle-1',
+      Boolean(expectedAwayHandle) && resumedSetup?.sessionResumption?.handle === expectedAwayHandle,
       JSON.stringify(resumedSetup?.sessionResumption)
     );
     check(
@@ -713,20 +896,26 @@ async function main(): Promise<void> {
     );
 
     // ---------------------------------------------------------------------
-    section('11. API key protection');
+    section('12. API key protection');
     // ---------------------------------------------------------------------
     const clientPayloads = JSON.stringify(client.messages);
     check('API key is never sent to the client', !clientPayloads.includes(TEST_API_KEY));
     const appLogs = app.logs.join('');
     check('API key is never written to server logs', !appLogs.includes(TEST_API_KEY));
+    check('Live access token is never sent to the client', !clientPayloads.includes(TEST_LIVE_TOKEN));
+    check(
+      'Server logs never contain the access token or a ticket query string',
+      !appLogs.includes(TEST_LIVE_TOKEN) && !appLogs.includes('ticket='),
+      'scanned captured server logs'
+    );
     check(
       'API key is only used in the server-to-server Gemini URL',
       mock.state.connections.every((connection) => connection.url.includes(TEST_API_KEY)),
-      mock.state.connections[0]?.url?.replace(TEST_API_KEY, '<redacted>')
+      mock.state.connections[mainConnectionIndex]?.url?.replace(TEST_API_KEY, '<redacted>')
     );
 
     // ---------------------------------------------------------------------
-    section('12. Terminal voice client (optional harness)');
+    section('13. Terminal voice client (optional harness)');
     // ---------------------------------------------------------------------
     const audioPath = path.join(ROOT, 'tools', '.tmp-terminal-reply.wav');
     try {
@@ -742,6 +931,8 @@ async function main(): Promise<void> {
           'tools/live-voice-client.ts',
           '--url',
           `ws://127.0.0.1:${APP_PORT}/live`,
+          '--token',
+          TEST_LIVE_TOKEN,
           '--say',
           `TOOL ${JSON.stringify({ name: 'search_medicines', args: { query: 'panadol', limit: 1 } })}`,
           '--no-play',
@@ -810,6 +1001,8 @@ async function main(): Promise<void> {
           'tools/live-voice-client.ts',
           '--url',
           `ws://127.0.0.1:${APP_PORT}/live`,
+          '--token',
+          TEST_LIVE_TOKEN,
           '--input',
           inputWavPath,
           '--no-play',
@@ -845,12 +1038,16 @@ async function main(): Promise<void> {
     client = null;
 
     // ---------------------------------------------------------------------
-    section('13. Failure handling: missing API key');
+    section('14. Failure handling: missing API key');
     // ---------------------------------------------------------------------
-    const noKey = makeAppServer(NO_KEY_PORT, { GEMINI_API_KEY: '', GEMINI_LIVE_MODEL: 'gemini-3.8-live' });
+    const noKey = makeAppServer(NO_KEY_PORT, {
+      GEMINI_API_KEY: '',
+      GEMINI_LIVE_MODEL: 'gemini-3.8-live',
+      LIVE_ACCESS_TOKEN: TEST_LIVE_TOKEN
+    });
     servers.push(noKey);
     await noKey.start();
-    const noKeyClient = await TestClient.connect(`ws://127.0.0.1:${NO_KEY_PORT}/live`);
+    const noKeyClient = await connectAuthorized(NO_KEY_PORT);
     const noKeyError = await noKeyClient.waitFor(
       (message) => message.status === 'error' && message.code === 'missing_api_key',
       { timeoutMs: 10000, label: 'missing api key error' }
@@ -864,18 +1061,20 @@ async function main(): Promise<void> {
     noKeyClient.close();
 
     // ---------------------------------------------------------------------
-    section('14. Failure handling: unreachable Gemini Live endpoint');
+    section('15. Failure handling: unreachable Gemini Live endpoint');
     // ---------------------------------------------------------------------
     const dead = makeAppServer(DEAD_GEMINI_PORT, {
       GEMINI_API_KEY: TEST_API_KEY,
       GEMINI_LIVE_BASE_URL: 'http://127.0.0.1:3199',
       GEMINI_LIVE_MODEL: 'gemini-3.8-live',
       LIVE_CONNECT_TIMEOUT_MS: '2500',
-      LIVE_MAX_RECONNECT_ATTEMPTS: '1'
+      LIVE_MAX_RECONNECT_ATTEMPTS: '1',
+      LIVE_ALLOW_BASE_URL_OVERRIDE: 'true',
+      LIVE_ACCESS_TOKEN: TEST_LIVE_TOKEN
     });
     servers.push(dead);
     await dead.start();
-    const deadClient = await TestClient.connect(`ws://127.0.0.1:${DEAD_GEMINI_PORT}/live`);
+    const deadClient = await connectAuthorized(DEAD_GEMINI_PORT);
     const connectError = await deadClient.waitFor(
       (message) => message.status === 'error' && message.code === 'live_connect_failed',
       { timeoutMs: 45000, label: 'live connect failure' }
@@ -888,6 +1087,169 @@ async function main(): Promise<void> {
     const deadStatus = await dead.http('/api/status');
     check('Server survives a failed Live connection', deadStatus.status === 200, `HTTP ${deadStatus.status}`);
     deadClient.close();
+
+    // ---------------------------------------------------------------------
+    section('16. Authentication: ticket expiry and fail-closed configuration');
+    // ---------------------------------------------------------------------
+    const expiry = makeAppServer(EXPIRY_PORT, {
+      GEMINI_API_KEY: '',
+      LIVE_ACCESS_TOKEN: TEST_LIVE_TOKEN,
+      LIVE_TICKET_TTL_MS: '700'
+    });
+    servers.push(expiry);
+    await expiry.start();
+    const expiringTicket = await getTicket(EXPIRY_PORT, TEST_LIVE_TOKEN);
+    await sleep(1200);
+    const expiredUpgrade = await expectUpgradeRejected(
+      `ws://127.0.0.1:${EXPIRY_PORT}/live?ticket=${encodeURIComponent(expiringTicket)}`,
+      401
+    );
+    check('Expired tickets are rejected', expiredUpgrade.includes('401'), expiredUpgrade.slice(0, 160));
+
+    const misconfigured = makeAppServer(MISCONFIG_PORT, {
+      GEMINI_API_KEY: '',
+      LIVE_ACCESS_TOKEN: '',
+      LIVE_REQUIRE_AUTH: 'true'
+    });
+    servers.push(misconfigured);
+    await misconfigured.start();
+    const misconfigStatus = await misconfigured.http('/api/live/auth-status');
+    check(
+      'Auth status distinguishes required-but-unconfigured',
+      misconfigStatus.status === 200 &&
+        misconfigStatus.json?.required === true &&
+        misconfigStatus.json?.configured === false,
+      JSON.stringify(misconfigStatus.json)
+    );
+    const misconfigTicket = await postTicket(MISCONFIG_PORT, TEST_LIVE_TOKEN);
+    check(
+      'Fail-closed: ticket endpoint returns 503 when the server token is missing',
+      misconfigTicket.status === 503,
+      `HTTP ${misconfigTicket.status} ${misconfigTicket.text.slice(0, 120)}`
+    );
+    const misconfigUpgrade = await expectUpgradeRejected(`ws://127.0.0.1:${MISCONFIG_PORT}/live`, 503);
+    check('Fail-closed: /live refuses upgrades when unconfigured', misconfigUpgrade.includes('503'), misconfigUpgrade.slice(0, 160));
+
+    // ---------------------------------------------------------------------
+    section('17. Authentication: explicit local-only no-auth mode');
+    // ---------------------------------------------------------------------
+    const noAuth = makeAppServer(NOAUTH_PORT, {
+      GEMINI_API_KEY: '',
+      LIVE_ACCESS_TOKEN: '',
+      LIVE_REQUIRE_AUTH: 'false'
+    });
+    servers.push(noAuth);
+    await noAuth.start();
+    const noAuthStatus = await noAuth.http('/api/live/auth-status');
+    check(
+      'Auth status reports the explicit no-auth mode',
+      noAuthStatus.json?.required === false,
+      JSON.stringify(noAuthStatus.json)
+    );
+    const noAuthTicket = await postTicket(NOAUTH_PORT, '');
+    check(
+      'No-auth mode returns authRequired:false without a ticket',
+      noAuthTicket.status === 200 && noAuthTicket.json?.authRequired === false,
+      `HTTP ${noAuthTicket.status} ${noAuthTicket.text.slice(0, 120)}`
+    );
+    const noAuthClient = await TestClient.connect(`ws://127.0.0.1:${NOAUTH_PORT}/live`);
+    const noAuthFallback = await noAuthClient.waitFor(
+      (message) => message.status === 'connected' && message.mode === 'fallback',
+      { timeoutMs: 10000, label: 'no-auth fallback session' }
+    );
+    check('No-auth mode is usable only when explicitly enabled', Boolean(noAuthFallback), JSON.stringify(noAuthFallback));
+    noAuthClient.close();
+
+    // ---------------------------------------------------------------------
+    section('18. Scheduled session rotation (long-call resilience)');
+    // ---------------------------------------------------------------------
+    const rotate = makeAppServer(ROTATE_PORT, {
+      GEMINI_API_KEY: TEST_API_KEY,
+      GEMINI_LIVE_BASE_URL: `http://127.0.0.1:${MOCK_PORT}`,
+      GEMINI_LIVE_MODEL: 'gemini-3.8-live',
+      GEMINI_LIVE_VOICE: 'Zephyr',
+      GEMINI_LIVE_LANGUAGE: 'ar',
+      LIVE_ALLOW_BASE_URL_OVERRIDE: 'true',
+      LIVE_ACCESS_TOKEN: TEST_LIVE_TOKEN,
+      LIVE_TICKET_TTL_MS: '30000',
+      LIVE_SESSION_ROTATE_MS: '1200',
+      LIVE_AUTO_GREETING: 'true'
+    });
+    servers.push(rotate);
+    await rotate.start();
+    const rotateBase = mock.state.connections.length;
+    const greetingsBeforeRotate = mock.state.greetingNudges;
+    const rotateClient = await connectAuthorized(ROTATE_PORT);
+    await rotateClient.waitFor((message) => message.status === 'connected' && message.mode === 'gemini-live', {
+      timeoutMs: 25000,
+      label: 'rotation first session connected'
+    });
+    await rotateClient.waitFor(
+      (message) => typeof message.outputTranscript === 'string' && message.outputTranscript.includes('دكتور دواء'),
+      { timeoutMs: 10000, label: 'rotation greeting transcript' }
+    );
+    await waitFor(() => mock!.state.connections.length > rotateBase, {
+      timeoutMs: 10000,
+      label: 'rotation first Gemini connection'
+    });
+    const rotateFirst = mock.state.connections[rotateBase];
+    const rotateHandle = `resume-initial-${rotateFirst.id}`;
+    await waitFor(() => mock!.state.resumptionHandles.includes(rotateHandle), {
+      timeoutMs: 5000,
+      label: 'rotation resumption handle'
+    });
+
+    const rotationStart = rotateClient.messages.length;
+    const rotateNotice = await rotateClient.waitFor(
+      (message) => message.status === 'reconnecting' && message.reason === 'scheduled_rotation',
+      { fromIndex: rotationStart, timeoutMs: 20000, label: 'scheduled rotation notice' }
+    );
+    check('Long sessions rotate before the provider limit', Boolean(rotateNotice), JSON.stringify(rotateNotice));
+    const rotationNoticeIndex = rotateClient.messages.indexOf(rotateNotice);
+    await rotateClient.waitFor(
+      (message) => message.status === 'connected' && message.mode === 'gemini-live' && message.resumed === true,
+      { fromIndex: rotationNoticeIndex, timeoutMs: 20000, label: 'rotation resumed session' }
+    );
+    await waitFor(() => mock!.state.connections.length > rotateBase + 1, {
+      timeoutMs: 10000,
+      label: 'rotation second Gemini connection'
+    });
+    const rotateSecond = mock.state.connections[rotateBase + 1];
+    check(
+      'Rotated session resumes with the latest handle',
+      rotateSecond.setup?.sessionResumption?.handle === rotateHandle,
+      JSON.stringify(rotateSecond.setup?.sessionResumption)
+    );
+    check(
+      'Rotation does not repeat the greeting',
+      mock.state.greetingNudges === greetingsBeforeRotate + 1,
+      `${mock.state.greetingNudges - greetingsBeforeRotate} greeting(s) for this session`
+    );
+    rotateClient.close();
+
+    // ---------------------------------------------------------------------
+    section('19. Authentication: brute-force rate limiting');
+    // ---------------------------------------------------------------------
+    const rate = makeAppServer(RATE_PORT, {
+      GEMINI_API_KEY: '',
+      LIVE_ACCESS_TOKEN: TEST_LIVE_TOKEN,
+      LIVE_AUTH_MAX_FAILURES: '5'
+    });
+    servers.push(rate);
+    await rate.start();
+    const rateStatuses: number[] = [];
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      // Spoofed X-Forwarded-For must NOT reset the limiter by default.
+      const response = await postTicket(RATE_PORT, WRONG_LIVE_TOKEN, {
+        'x-forwarded-for': `203.0.113.${attempt + 1}`
+      });
+      rateStatuses.push(response.status);
+    }
+    check(
+      'Repeated bad tokens are rate-limited (429), spoofed XFF cannot bypass',
+      rateStatuses.includes(429) && rateStatuses[0] === 401,
+      rateStatuses.join(',')
+    );
   } catch (error: any) {
     check('Test suite completed without an uncaught exception', false, error?.stack || String(error));
   } finally {
@@ -906,6 +1268,13 @@ async function main(): Promise<void> {
       /* ignore */
     }
   }
+
+  check(
+    'Test report contains no API key or access token',
+    !JSON.stringify(checks).includes(TEST_API_KEY) &&
+      !JSON.stringify(checks).includes(TEST_LIVE_TOKEN),
+    'scanned all recorded check details'
+  );
 
   const passed = checks.filter((entry) => entry.ok).length;
   const failed = checks.length - passed;

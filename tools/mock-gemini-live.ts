@@ -33,6 +33,7 @@ export interface MockGeminiState {
   greetingNudges: number;
   toolResponses: any[];
   toolCalls: any[];
+  resumptionHandles: string[];
 }
 
 export interface MockGeminiServer {
@@ -84,7 +85,8 @@ export async function startMockGeminiLive(port = 3100): Promise<MockGeminiServer
     connections: [],
     greetingNudges: 0,
     toolResponses: [],
-    toolCalls: []
+    toolCalls: [],
+    resumptionHandles: []
   };
 
   let nextConnectionId = 1;
@@ -128,6 +130,18 @@ export async function startMockGeminiLive(port = 3100): Promise<MockGeminiServer
       if (message.setup) {
         connection.setup = message.setup;
         send(ws, { setupComplete: { sessionId: `mock-session-${connection.id}` } });
+        // Real Live sessions periodically publish resumption handles; emulate
+        // that so rotation/resumption can be verified.
+        setTimeout(() => {
+          const initialHandle = `resume-initial-${connection.id}`;
+          state.resumptionHandles.push(initialHandle);
+          send(ws, {
+            sessionResumptionUpdate: {
+              newHandle: initialHandle,
+              resumable: true
+            }
+          });
+        }, 30);
         return;
       }
 
@@ -180,7 +194,8 @@ export async function startMockGeminiLive(port = 3100): Promise<MockGeminiServer
         }
 
         if (text.includes('GOAWAY')) {
-          const handle = `resume-handle-${resumeHandleCounter++}`;
+          const handle = `resume-away-${connection.id}-${resumeHandleCounter++}`;
+          state.resumptionHandles.push(handle);
           // Send handle + goAway in the SAME server message, like a real
           // graceful shutdown can, so the agent must persist the handle first.
           send(ws, {
