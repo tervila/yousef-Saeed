@@ -6,3 +6,7 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Dr. Dawa terminal voice recordings / temp test files
+recordings/
+tools/.tmp-*

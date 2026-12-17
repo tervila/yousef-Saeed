@@ -807,6 +807,12 @@ export function getOtcRecommendationsForSymptoms(
 ): Medicine[] {
   initializeEgyptianDrugDatabase();
 
+  // Hard safety gate: never suggest anything while red-flag emergency symptoms
+  // are present, regardless of which caller (voice agent or text chat) asks.
+  if (evaluateEmergencyRedFlags(symptoms.join(' ')).isEmergency) {
+    return [];
+  }
+
   const joined = symptoms.join(' ').toLowerCase();
   const normSymptom = normalizeArabicText(joined) + ' ' + normalizeEnglishText(joined);
 
@@ -861,6 +867,12 @@ export function getOtcRecommendationsForSymptoms(
       // Double check allergy safety
       const med = hits[0];
       const activeLower = med.genericNameEn.toLowerCase();
+
+      // Safety invariant: this function only ever returns genuine OTC products.
+      // Prescription-only (or unclassified) records are never suggested.
+      if (med.isPrescriptionOnly || med.isOtc !== true) {
+        continue;
+      }
       if (isAllergicToPenicillin && (activeLower.includes('amoxicillin') || activeLower.includes('penicillin'))) {
         continue;
       }
@@ -869,6 +881,19 @@ export function getOtcRecommendationsForSymptoms(
       }
       if (isHypertensive && activeLower.includes('pseudoephedrine')) {
         continue;
+      }
+      if (patientContext.isPregnantOrLactating) {
+        // NSAIDs and vasoconstrictor decongestants are unsafe in pregnancy /
+        // breastfeeding; paracetamol remains the conservative option.
+        if (
+          activeLower.includes('ibuprofen') ||
+          activeLower.includes('diclofenac') ||
+          activeLower.includes('aspirin') ||
+          activeLower.includes('pseudoephedrine') ||
+          activeLower.includes('codeine')
+        ) {
+          continue;
+        }
       }
       recommended.push(med);
     }

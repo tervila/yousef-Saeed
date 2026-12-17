@@ -9,7 +9,10 @@
     "start": "tsx server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "agent:voice": "tsx tools/live-voice-client.ts",
+    "agent:status": "tsx tools/live-voice-client.ts --status",
+    "agent:test": "tsx tools/test-live-agent.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
