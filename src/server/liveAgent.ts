@@ -19,8 +19,7 @@ import {
   Modality,
   StartSensitivity,
   EndSensitivity,
-  ActivityHandling,
-  FunctionResponseScheduling
+  ActivityHandling
 } from '@google/genai';
 import type {
   FunctionCall,
@@ -806,13 +805,11 @@ export class LiveVoiceSession {
       const functionResponse: FunctionResponse = {
         id,
         name,
-        response: outcome as Record<string, unknown>,
-        ...(modelSupportsBlockingTools(this.currentModel)
-          ? { scheduling: FunctionResponseScheduling.SCHEDULING_UNSPECIFIED }
-          : {})
+        response: outcome as Record<string, unknown>
       };
-      // For blocking tools the response itself resumes generation; INTERRUPT is
-      // only meaningful for NON_BLOCKING calls, so it is deliberately omitted.
+      // BLOCKING calls resume generation as soon as the response arrives, and
+      // INTERRUPT is only meaningful for NON_BLOCKING calls, so no scheduling
+      // hint is sent here.
 
       try {
         this.session.sendToolResponse({ functionResponses: [functionResponse] });
