@@ -19,10 +19,15 @@
  */
 
 import { spawn, spawnSync, type ChildProcess } from 'child_process';
+import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
 import readline from 'readline';
 import { WebSocket } from 'ws';
+
+// Local convenience: read DR_DAWA_ACCESS_TOKEN / DR_DAWA_WS_URL from the same
+// git-ignored .env as the server, so a local call needs no exported secrets.
+dotenv.config({ quiet: true });
 
 // ---------------------------------------------------------------------------
 // CLI parsing

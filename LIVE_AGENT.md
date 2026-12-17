@@ -298,12 +298,22 @@ No frontend component was added or redesigned.
 
 ### 7.2 Configure
 
+Secrets are read by the Node server from the process environment and from a
+**git-ignored `.env` file at the project root**. This repository has no
+Arena-managed secrets file; if your Arena project dashboard offers an
+Environment/Secrets panel, the same variable names work there because the app
+reads `process.env`. Never commit `.env` or paste its values into chat.
+
 ```bash
 cp .env.example .env
 # edit .env and set at least:
 #   GEMINI_API_KEY="..."                 (required for real voice)
 #   LIVE_ACCESS_TOKEN="$(openssl rand -hex 32)"   (required by default)
 ```
+
+The terminal client now also reads `.env`, so a local run can use the same
+`LIVE_ACCESS_TOKEN` (copied to `DR_DAWA_ACCESS_TOKEN`) without exporting it in
+the shell.
 
 `LIVE_ACCESS_TOKEN` is the shared secret a trusted client exchanges for a
 one-time ticket. If it is missing while `LIVE_REQUIRE_AUTH=true` (the default),

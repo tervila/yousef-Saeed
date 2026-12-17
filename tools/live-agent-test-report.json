@@ -1,6 +1,6 @@
 {
   "suite": "Dr. Dawa live voice agent (offline protocol end-to-end)",
-  "createdAt": "2026-12-17T21:13:38.649Z",
+  "createdAt": "2026-12-17T21:19:25.664Z",
   "mode": "protocol-level Gemini Live mock + real server + real Egyptian drug database",
   "passed": 89,
   "total": 89,
@@ -292,7 +292,7 @@
       "id": "48",
       "name": "generate_medical_report returns a report id",
       "ok": true,
-      "detail": "REP-41983869"
+      "detail": "REP-42331563"
     },
     {
       "id": "49",
@@ -412,7 +412,7 @@
       "id": "68",
       "name": "Terminal client connects, prints transcripts and tool results",
       "ok": true,
-      "detail": "٠٩:١٣:٠٦ م 🛠️ tool call → search_medicines {\"query\":\"panadol\",\"limit\":1} | ٠٩:١٣:٠٦ م 🧾 tool result ← search_medicines [ok] {\"status\":\"ok\",\"foundCount\":1} | ٠٩:١٣:٠٦ م 🩺 تم تنفيذ search_medicines من قاعدة البيانات المصرية. | ٠٩:١٣:١١ م 💾 saved reply audio to /home/user/yousef-Saeed/tools/.tmp-terminal-reply.wav"
+      "detail": "٠٩:١٨:٥٣ م 🛠️ tool call → search_medicines {\"query\":\"panadol\",\"limit\":1} | ٠٩:١٨:٥٣ م 🧾 tool result ← search_medicines [ok] {\"status\":\"ok\",\"foundCount\":1} | ٠٩:١٨:٥٣ م 🩺 تم تنفيذ search_medicines من قاعدة البيانات المصرية. | ٠٩:١٨:٥٩ م 💾 saved reply audio to /home/user/yousef-Saeed/tools/.tmp-terminal-reply.wav"
     },
     {
       "id": "69",
