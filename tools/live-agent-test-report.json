@@ -1,0 +1,544 @@
+{
+  "suite": "Dr. Dawa live voice agent (offline protocol end-to-end)",
+  "createdAt": "2026-12-17T22:34:29.984Z",
+  "mode": "protocol-level Gemini Live mock + real server + real Egyptian drug database",
+  "passed": 89,
+  "total": 89,
+  "failed": 0,
+  "checks": [
+    {
+      "id": "01",
+      "name": "GET /api/status returns 200",
+      "ok": true,
+      "detail": "HTTP 200"
+    },
+    {
+      "id": "02",
+      "name": "Live agent reports configured",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "03",
+      "name": "Status exposes Gemini Live model candidates",
+      "ok": true,
+      "detail": "[\"gemini-3.8-live\",\"gemini-4-live\",\"gemini-live-1\"]"
+    },
+    {
+      "id": "04",
+      "name": "Status exposes all 6 pharmacy tools",
+      "ok": true,
+      "detail": "[\"search_medicines\",\"get_drug_details\",\"check_drug_interactions\",\"get_otc_recommendations\",\"generate_medical_report\",\"evaluate_emergency_signs\"]"
+    },
+    {
+      "id": "05",
+      "name": "Egyptian database is loaded (27,617 records)",
+      "ok": true,
+      "detail": "27617"
+    },
+    {
+      "id": "06",
+      "name": "Status payload contains no API key",
+      "ok": true,
+      "detail": "scanned /api/status body for the key"
+    },
+    {
+      "id": "07",
+      "name": "/api/status reports live authentication as required and configured",
+      "ok": true,
+      "detail": "{\"required\":true,\"configured\":true,\"allowQueryToken\":false,\"allowedOriginsCount\":0,\"ticketTtlMs\":30000,\"browser\":{\"authRequired\":true,\"pairingConfigured\":false,\"trustSameOrigin\":true,\"sessionTtlMs\":2592000000}}"
+    },
+    {
+      "id": "08",
+      "name": "Status payload contains no live access token",
+      "ok": true,
+      "detail": "scanned /api/status body for the token"
+    },
+    {
+      "id": "09",
+      "name": "Unauthenticated /live connection is rejected",
+      "ok": true,
+      "detail": "HTTP 401 {\"error\":\"missing_ticket\",\"message\":\"Authentication required. POST /api/live/ticket with your access token first, then connect with ?ticket=.\"}"
+    },
+    {
+      "id": "10",
+      "name": "Forged ticket is rejected",
+      "ok": true,
+      "detail": "HTTP 401 {\"error\":\"invalid_ticket\",\"message\":\"The voice session ticket is invalid, expired or already used. Request a new ticket.\"}"
+    },
+    {
+      "id": "11",
+      "name": "Wrong access token is rejected at the ticket endpoint",
+      "ok": true,
+      "detail": "HTTP 401 {\"error\":\"invalid_access_token\",\"message\":\"Send Authorization: Bearer <LIVE_ACCESS_TOKEN>.\"}"
+    },
+    {
+      "id": "12",
+      "name": "Missing access token is rejected at the ticket endpoint",
+      "ok": true,
+      "detail": "HTTP 401 {\"error\":\"invalid_access_token\",\"message\":\"Send Authorization: Bearer <LIVE_ACCESS_TOKEN>.\"}"
+    },
+    {
+      "id": "13",
+      "name": "Valid access token issues a short-lived ticket",
+      "ok": true,
+      "detail": "HTTP 200, ticket length 171, expiresInMs 30000"
+    },
+    {
+      "id": "14",
+      "name": "Cross-origin browser upgrade is rejected",
+      "ok": true,
+      "detail": "HTTP 403 {\"error\":\"origin_not_allowed\",\"message\":\"This Origin is not allowed to open Dr. Dawa voice sessions.\"}"
+    },
+    {
+      "id": "15",
+      "name": "Tickets are single-use (replay is rejected)",
+      "ok": true,
+      "detail": "HTTP 401 {\"error\":\"ticket_already_used\",\"message\":\"The voice session ticket is invalid, expired or already used. Request a new ticket.\"}"
+    },
+    {
+      "id": "16",
+      "name": "Agent opens a Gemini Live session",
+      "ok": true,
+      "detail": "{\"status\":\"connected\",\"mode\":\"gemini-live\",\"model\":\"gemini-3.8-live\",\"voice\":\"Zephyr\",\"languageCode\":\"ar\",\"resumed\":false,\"inputSampleRate\":16000,\"outputSampleRate\":24000,\"tools\":[\"search_medicines\",\"get_drug_details\",\"check_drug_interactions\",\"get_otc_recommendations\",\"generate_medical_report\",\"evaluate_emergency_signs\"]}"
+    },
+    {
+      "id": "17",
+      "name": "Configured model was used",
+      "ok": true,
+      "detail": "gemini-3.8-live"
+    },
+    {
+      "id": "18",
+      "name": "Gemini setup requests native audio output only",
+      "ok": true,
+      "detail": "[\"AUDIO\"]"
+    },
+    {
+      "id": "19",
+      "name": "Gemini setup includes the Dr. Dawa system instruction",
+      "ok": true,
+      "detail": "system instruction present"
+    },
+    {
+      "id": "20",
+      "name": "Gemini setup registers the 6 pharmaceutical function declarations",
+      "ok": true,
+      "detail": "search_medicines,get_drug_details,check_drug_interactions,get_otc_recommendations,generate_medical_report,evaluate_emergency_signs"
+    },
+    {
+      "id": "21",
+      "name": "Function declarations are blocking (grounded answers)",
+      "ok": true,
+      "detail": "BLOCKING behavior"
+    },
+    {
+      "id": "22",
+      "name": "Gemini setup configures the voice",
+      "ok": true,
+      "detail": "{\"languageCode\":\"ar\",\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":\"Zephyr\"}}}"
+    },
+    {
+      "id": "23",
+      "name": "Gemini setup enables input + output transcription",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "24",
+      "name": "Gemini setup configures automatic VAD / barge-in",
+      "ok": true,
+      "detail": "{\"automaticActivityDetection\":{\"startOfSpeechSensitivity\":\"START_SENSITIVITY_HIGH\",\"endOfSpeechSensitivity\":\"END_SENSITIVITY_HIGH\",\"prefixPaddingMs\":20,\"silenceDurationMs\":500},\"activityHandling\":\"START_OF_ACTIVITY_INTERRUPTS\"}"
+    },
+    {
+      "id": "25",
+      "name": "Gemini setup configures session resumption + context compression",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "26",
+      "name": "Agent greets the patient automatically",
+      "ok": true,
+      "detail": "أهلاً بيك، أنا دكتور دواء. عامل إيه؟ اتفضل، سامعك."
+    },
+    {
+      "id": "27",
+      "name": "Greeting trigger was sent once",
+      "ok": true,
+      "detail": "1"
+    },
+    {
+      "id": "28",
+      "name": "Server forwards 24 kHz native PCM audio to the client",
+      "ok": true,
+      "detail": "11520 bytes, audio/pcm;rate=24000"
+    },
+    {
+      "id": "29",
+      "name": "Microphone PCM reaches Gemini Live unchanged",
+      "ok": true,
+      "detail": "3200 bytes"
+    },
+    {
+      "id": "30",
+      "name": "Audio is labelled 16 kHz PCM, mono",
+      "ok": true,
+      "detail": "audio/pcm;rate=16000"
+    },
+    {
+      "id": "31",
+      "name": "search_medicines executed on the backend",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "32",
+      "name": "search_medicines returns real Egyptian records with price",
+      "ok": true,
+      "detail": "panadol extra optizorb 48 f.c. tabs | 116 ج.م (EGP)"
+    },
+    {
+      "id": "33",
+      "name": "Tool response keeps the model function-call id",
+      "ok": true,
+      "detail": "mock-call-1"
+    },
+    {
+      "id": "34",
+      "name": "Tool result is reported back to the client",
+      "ok": true,
+      "detail": "{\"status\":\"ok\",\"foundCount\":2}"
+    },
+    {
+      "id": "35",
+      "name": "Spoken answer audio follows the tool result",
+      "ok": true,
+      "detail": "audio chunk received"
+    },
+    {
+      "id": "36",
+      "name": "get_drug_details resolves a verified record",
+      "ok": true,
+      "detail": "concor 5 mg 30 f.c. tabs | 72 ج.م (EGP)"
+    },
+    {
+      "id": "37",
+      "name": "Prescription-only status is exposed from the backend",
+      "ok": true,
+      "detail": "otcStatus=prescription_only"
+    },
+    {
+      "id": "38",
+      "name": "check_drug_interactions returns the backend audit status",
+      "ok": true,
+      "detail": "known_interaction_found"
+    },
+    {
+      "id": "39",
+      "name": "A real major interaction is detected",
+      "ok": true,
+      "detail": "1 interaction(s)"
+    },
+    {
+      "id": "40",
+      "name": "OTC tool refuses incomplete assessment",
+      "ok": true,
+      "detail": "[\"allergy_status\",\"chronic_status\",\"is_pregnant_or_lactating\"]"
+    },
+    {
+      "id": "41",
+      "name": "OTC tool returns the questions to ask aloud",
+      "ok": true,
+      "detail": "هل عندك حساسية من أي دواء زي البنسلين أو الأسبرين؟"
+    },
+    {
+      "id": "42",
+      "name": "OTC tool approves a completed safe assessment",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "43",
+      "name": "Every OTC recommendation is non-prescription and verified",
+      "ok": true,
+      "detail": "panadol extra optizorb 48 f.c. tabs (116 ج.م (EGP)) | brufen 100mg/5ml syrup 150ml (44 ج.م (EGP))"
+    },
+    {
+      "id": "44",
+      "name": "Backend explicitly blocks dosage invention",
+      "ok": true,
+      "detail": "ممنوع تحديد جرعة من المساعد الصوتي؛ الجرعة من النشرة الداخلية أو من الصيدلي/الطبيب."
+    },
+    {
+      "id": "45",
+      "name": "Emergency red flags hard-stop OTC recommendations",
+      "ok": true,
+      "detail": "emergency"
+    },
+    {
+      "id": "46",
+      "name": "evaluate_emergency_signs returns ambulance guidance",
+      "ok": true,
+      "detail": "هيئة الإسعاف المصرية: 123 | الطوارئ المركزية: 112"
+    },
+    {
+      "id": "47",
+      "name": "Server-side transcript screen raises an emergency event",
+      "ok": true,
+      "detail": "ألم في الصدر"
+    },
+    {
+      "id": "48",
+      "name": "generate_medical_report returns a report id",
+      "ok": true,
+      "detail": "REP-46832386"
+    },
+    {
+      "id": "49",
+      "name": "Generated report is retrievable by id",
+      "ok": true,
+      "detail": "HTTP 200"
+    },
+    {
+      "id": "50",
+      "name": "Report contains the real interaction audit",
+      "ok": true,
+      "detail": "1 interaction(s)"
+    },
+    {
+      "id": "51",
+      "name": "Report includes a medical disclaimer",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "52",
+      "name": "Server forwards the VAD interruption signal",
+      "ok": true,
+      "detail": "server_vad_barge_in"
+    },
+    {
+      "id": "53",
+      "name": "Client received partial audio before the interruption",
+      "ok": true,
+      "detail": "audio + interrupted"
+    },
+    {
+      "id": "54",
+      "name": "Agent keeps listening and calling tools after interruption",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "55",
+      "name": "Cancelled function call is acknowledged",
+      "ok": true,
+      "detail": "{\"type\":\"toolCancelled\",\"id\":\"mock-call-10\",\"name\":\"search_medicines\"}"
+    },
+    {
+      "id": "56",
+      "name": "Cancelled function call is not executed / answered",
+      "ok": true,
+      "detail": "0 response(s)"
+    },
+    {
+      "id": "57",
+      "name": "Agent reports a reconnection attempt",
+      "ok": true,
+      "detail": "go_away"
+    },
+    {
+      "id": "58",
+      "name": "Agent reconnects automatically",
+      "ok": true,
+      "detail": "gemini-3.8-live"
+    },
+    {
+      "id": "59",
+      "name": "Reconnected session reports resumption",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "60",
+      "name": "Session resumption handle is sent to Gemini",
+      "ok": true,
+      "detail": "{\"handle\":\"resume-away-2-1\"}"
+    },
+    {
+      "id": "61",
+      "name": "Agent does not repeat the greeting after reconnecting",
+      "ok": true,
+      "detail": "1 greeting nudge(s)"
+    },
+    {
+      "id": "62",
+      "name": "Tools still work on the resumed session",
+      "ok": true,
+      "detail": "ok"
+    },
+    {
+      "id": "63",
+      "name": "API key is never sent to the client",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "64",
+      "name": "API key is never written to server logs",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "65",
+      "name": "Live access token is never sent to the client",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "66",
+      "name": "Server logs never contain the access token or a ticket query string",
+      "ok": true,
+      "detail": "scanned captured server logs"
+    },
+    {
+      "id": "67",
+      "name": "API key is only used in the server-to-server Gemini URL",
+      "ok": true,
+      "detail": "//ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=<redacted>"
+    },
+    {
+      "id": "68",
+      "name": "Terminal client connects, prints transcripts and tool results",
+      "ok": true,
+      "detail": "١٠:٣٣:٥٤ م 🛠️ tool call → search_medicines {\"query\":\"panadol\",\"limit\":1} | ١٠:٣٣:٥٤ م 🧾 tool result ← search_medicines [ok] {\"status\":\"ok\",\"foundCount\":1} | ١٠:٣٣:٥٤ م 🩺 تم تنفيذ search_medicines من قاعدة البيانات المصرية. | ١٠:٣٤:٠٠ م 💾 saved reply audio to /home/user/yousef-Saeed/tools/.tmp-terminal-reply.wav"
+    },
+    {
+      "id": "69",
+      "name": "Terminal client saves Dr. Dawa speech to a WAV file",
+      "ok": true,
+      "detail": "19244 bytes"
+    },
+    {
+      "id": "70",
+      "name": "Terminal client exits cleanly",
+      "ok": true,
+      "detail": "exit 0 "
+    },
+    {
+      "id": "71",
+      "name": "Terminal client streams a recorded WAV to Gemini",
+      "ok": true,
+      "detail": "6 audio chunk(s) received by Gemini"
+    },
+    {
+      "id": "72",
+      "name": "WAV-input run exits cleanly",
+      "ok": true,
+      "detail": "exit 0 "
+    },
+    {
+      "id": "73",
+      "name": "Missing key is reported clearly instead of faking a voice",
+      "ok": true,
+      "detail": "GEMINI_API_KEY is not configured on the server. Dr. Dawa live voice requires a server-side Gemini API key."
+    },
+    {
+      "id": "74",
+      "name": "Server stays healthy without a key (demo mode)",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "75",
+      "name": "Unreachable Gemini endpoint produces an actionable error",
+      "ok": true,
+      "detail": "live_connect_failed"
+    },
+    {
+      "id": "76",
+      "name": "Error explains the missing connection without leaking the key",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "77",
+      "name": "Server survives a failed Live connection",
+      "ok": true,
+      "detail": "HTTP 200"
+    },
+    {
+      "id": "78",
+      "name": "Expired tickets are rejected",
+      "ok": true,
+      "detail": "HTTP 401 {\"error\":\"expired_ticket\",\"message\":\"The voice session ticket is invalid, expired or already used. Request a new ticket.\"}"
+    },
+    {
+      "id": "79",
+      "name": "Auth status distinguishes required-but-unconfigured",
+      "ok": true,
+      "detail": "{\"required\":true,\"configured\":false,\"allowQueryToken\":false,\"allowedOriginsCount\":0,\"ticketTtlMs\":60000}"
+    },
+    {
+      "id": "80",
+      "name": "Fail-closed: ticket endpoint returns 503 when the server token is missing",
+      "ok": true,
+      "detail": "HTTP 503 {\"error\":\"live_auth_not_configured\",\"message\":\"LIVE_ACCESS_TOKEN is missing or too short (minimum 16 characters). Set it"
+    },
+    {
+      "id": "81",
+      "name": "Fail-closed: /live refuses upgrades when unconfigured",
+      "ok": true,
+      "detail": "HTTP 503 {\"error\":\"live_auth_not_configured\",\"message\":\"LIVE_ACCESS_TOKEN is missing or too short. Set it on the server and restart.\"}"
+    },
+    {
+      "id": "82",
+      "name": "Auth status reports the explicit no-auth mode",
+      "ok": true,
+      "detail": "{\"required\":false,\"configured\":false,\"allowQueryToken\":false,\"allowedOriginsCount\":0,\"ticketTtlMs\":60000}"
+    },
+    {
+      "id": "83",
+      "name": "No-auth mode returns authRequired:false without a ticket",
+      "ok": true,
+      "detail": "HTTP 200 {\"authRequired\":false,\"wsPath\":\"/live\",\"notice\":\"LIVE_REQUIRE_AUTH=false: the /live endpoint is unauthenticated (local d"
+    },
+    {
+      "id": "84",
+      "name": "No-auth mode is usable only when explicitly enabled",
+      "ok": true,
+      "detail": "{\"status\":\"connected\",\"mode\":\"fallback\",\"notice\":\"Gemini Live غير متاح: مفتاح GEMINI_API_KEY غير مضبوط على الخادم.\"}"
+    },
+    {
+      "id": "85",
+      "name": "Long sessions rotate before the provider limit",
+      "ok": true,
+      "detail": "{\"status\":\"reconnecting\",\"reason\":\"scheduled_rotation\",\"attempt\":1,\"delayMs\":0}"
+    },
+    {
+      "id": "86",
+      "name": "Rotated session resumes with the latest handle",
+      "ok": true,
+      "detail": "{\"handle\":\"resume-initial-6\"}"
+    },
+    {
+      "id": "87",
+      "name": "Rotation does not repeat the greeting",
+      "ok": true,
+      "detail": "1 greeting(s) for this session"
+    },
+    {
+      "id": "88",
+      "name": "Repeated bad tokens are rate-limited (429), spoofed XFF cannot bypass",
+      "ok": true,
+      "detail": "401,401,401,401,401,429,429,429"
+    },
+    {
+      "id": "89",
+      "name": "Test report contains no API key or access token",
+      "ok": true,
+      "detail": "scanned all recorded check details"
+    }
+  ]
+}

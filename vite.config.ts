@@ -40,6 +40,9 @@ export default defineConfig(() => {
       },
     },
     server: {
+      // Arena/E2B previews are served from <port>-<sandbox>.e2b.app; without
+      // this, Vite's host check returns HTTP 403 for the live preview.
+      allowedHosts: ['.e2b.app'],
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
